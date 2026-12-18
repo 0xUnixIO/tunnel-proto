@@ -1,0 +1,22 @@
+[package]
+name = "tunnel-proto"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "隧道协议 SDK：AnyTLS、Shadowsocks 2022、UoT，服务端与客户端共用"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/0xUnixIO/tunnel-proto"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+md-5 = "0.10"
+rand = "0.10"
+shadowsocks = { version = "1.25", default-features = false, features = ["aead-cipher-2022"] }
+tokio = { version = "1", features = ["io-util", "sync", "time", "macros", "rt"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "deny"
