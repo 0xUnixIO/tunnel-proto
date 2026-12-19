@@ -1117,6 +1117,7 @@ name = "tunnel-proto"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "blake3",
  "bytes",
  "md-5",
  "rand",

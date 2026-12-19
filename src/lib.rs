@@ -4,5 +4,6 @@
 
 pub mod addr;
 pub mod anytls;
+pub mod nyx;
 pub mod ss;
 pub mod uot;

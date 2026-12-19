@@ -9,6 +9,7 @@ repository = "https://github.com/0xUnixIO/tunnel-proto"
 
 [dependencies]
 base64 = "0.22"
+blake3 = "1.8"
 bytes = "1"
 md-5 = "0.10"
 rand = "0.10"
