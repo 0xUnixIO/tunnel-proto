@@ -18,8 +18,24 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::{Cmd, HEADER, MAX_PAYLOAD, Settings, padding::Scheme, put_header};
+use super::{AUTH_LEN, Cmd, HEADER, MAX_PAYLOAD, Settings, padding::Scheme, put_header};
 use crate::addr::invalid;
+
+/// 拆开连接开头的认证头：密码哈希，和随后要用 [`skip_padding`] 跳过的填充长度。
+///
+/// 认出用户（按哈希查表）以及认不出时怎么回应，由调用方决定。
+pub fn parse_auth(head: &[u8; AUTH_LEN]) -> ([u8; 32], u16) {
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&head[..32]);
+    (hash, u16::from_be_bytes([head[32], head[33]]))
+}
+
+/// 跳过认证头后面的填充。填充没读完连接就断了，返回错误。
+pub async fn skip_padding<R: AsyncRead + Unpin>(r: &mut R, len: u16) -> io::Result<()> {
+    let want = u64::from(len);
+    let got = tokio::io::copy(&mut (&mut *r).take(want), &mut tokio::io::sink()).await?;
+    if got == want { Ok(()) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
+}
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -128,13 +144,27 @@ impl<W> StreamWriter<W> {
 
 impl<W: AsyncWrite + Unpin> StreamWriter<W> {
     /// 发送一块下行数据。`buf` 的前 [`HEADER`] 字节留给帧头，省掉一次拷贝。
+    ///
+    /// 数据超过一帧的上限（[`MAX_PAYLOAD`]）时拆成多帧发出，只有第一帧免拷贝。
     pub async fn send_prefixed(&self, buf: &mut [u8]) -> io::Result<()> {
         if self.finished.load(Acquire) {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let len = buf.len() - HEADER;
-        put_header(buf, Cmd::Push, self.id, len);
-        self.shared.write(buf).await
+        if len <= MAX_PAYLOAD {
+            put_header(buf, Cmd::Push, self.id, len);
+            return self.shared.write(buf).await;
+        }
+        let (first, rest) = buf.split_at_mut(HEADER + MAX_PAYLOAD);
+        put_header(first, Cmd::Push, self.id, MAX_PAYLOAD);
+        self.shared.write(first).await?;
+        for part in rest.chunks(MAX_PAYLOAD) {
+            let mut f = vec![0u8; HEADER + part.len()];
+            put_header(&mut f, Cmd::Push, self.id, part.len());
+            f[HEADER..].copy_from_slice(part);
+            self.shared.write(&f).await?;
+        }
+        Ok(())
     }
 
     /// 告诉客户端目标已连上。客户端 3 秒等不到就会断开整条连接。
@@ -436,6 +466,40 @@ mod tests {
             assert_eq!(read_frame(&mut c).await, (2, id, b"pong".to_vec()));
             assert_eq!(read_frame(&mut c).await, (3, id, vec![]));
         }
+    }
+
+    #[tokio::test]
+    async fn auth_head_and_padding() {
+        let hash = crate::anytls::password_hash("secret");
+        let mut wire = hash.to_vec();
+        wire.extend(5u16.to_be_bytes());
+        wire.extend([0u8; 5]);
+        wire.extend(b"next");
+        let mut r = &wire[..];
+        let mut head = [0u8; AUTH_LEN];
+        r.read_exact(&mut head).await.unwrap();
+        assert_eq!(parse_auth(&head), (hash, 5));
+        skip_padding(&mut r, 5).await.unwrap();
+        assert_eq!(r, b"next", "只跳过填充，不多读");
+        assert!(skip_padding(&mut &[0u8; 3][..], 5).await.is_err(), "填充不够");
+    }
+
+    #[tokio::test]
+    async fn oversized_send_is_split_into_frames() {
+        let opts = Options::default();
+        let (mut c, mut streams, _t) = start(opts.clone());
+        c.write_all(&hello(&opts)).await.unwrap();
+        assert_eq!(read_frame(&mut c).await.0, 10);
+        c.write_all(&frame(Cmd::Syn, 1, b"")).await.unwrap();
+        let w = streams.recv().await.unwrap().writer();
+        let data: Vec<u8> = (0..MAX_PAYLOAD + 100).map(|i| i as u8).collect();
+        let mut buf = vec![0u8; HEADER];
+        buf.extend(&data);
+        w.send_prefixed(&mut buf).await.unwrap();
+        let (c1, id1, d1) = read_frame(&mut c).await;
+        let (c2, id2, d2) = read_frame(&mut c).await;
+        assert_eq!((c1, id1, d1.len(), c2, id2, d2.len()), (2, 1, MAX_PAYLOAD, 2, 1, 100));
+        assert_eq!([d1, d2].concat(), data);
     }
 
     #[tokio::test]

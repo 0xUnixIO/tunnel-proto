@@ -403,7 +403,7 @@ mod tests {
     async fn tcp_round_trip_identifies_the_user() {
         let srv = server();
         let (a, b) = duplex(1 << 16);
-        let target = Target::domain("example.com", 443);
+        let target = Target::domain("example.com", 443).unwrap();
         let mut c = client(11).connect(a, &target);
         c.write_all(b"hello").await.unwrap();
         c.flush().await.unwrap();
@@ -422,7 +422,7 @@ mod tests {
     #[tokio::test]
     async fn tcp_unknown_user_is_rejected() {
         let (a, b) = duplex(1 << 16);
-        let mut c = client(99).connect(a, &Target::domain("example.com", 443));
+        let mut c = client(99).connect(a, &Target::domain("example.com", 443).unwrap());
         c.write_all(b"x").await.unwrap();
         c.flush().await.unwrap();
         assert!(server().accept(b, Duration::from_secs(5)).await.is_err());
@@ -432,7 +432,7 @@ mod tests {
     async fn tcp_without_user_identity_is_rejected() {
         let (a, b) = duplex(1 << 16);
         let only_server_psk = Client::new(method(METHOD).unwrap(), &b64(1)).unwrap();
-        let mut c = only_server_psk.connect(a, &Target::domain("example.com", 443));
+        let mut c = only_server_psk.connect(a, &Target::domain("example.com", 443).unwrap());
         c.write_all(b"x").await.unwrap();
         c.flush().await.unwrap();
         assert!(server().accept(b, Duration::from_secs(5)).await.is_err());
@@ -495,7 +495,7 @@ mod tests {
     #[test]
     fn udp_unknown_or_anonymous_user_is_dropped() {
         let srv = server();
-        let target = Target::domain("example.com", 53);
+        let target = Target::domain("example.com", 53).unwrap();
         let mut pkt = BytesMut::new();
         client(99).udp().encode(&target, b"q", &mut pkt);
         assert!(srv.decode_udp(&mut pkt.to_vec()).is_err());
@@ -509,7 +509,7 @@ mod tests {
         assert_eq!(t(Address::DomainNameAddress("[::1]".into(), 80)), "[::1]:80".parse::<SocketAddr>().unwrap().into());
         assert_eq!(t(Address::DomainNameAddress("1.2.3.4".into(), 80)), "1.2.3.4:80".parse::<SocketAddr>().unwrap().into());
         assert_eq!(t(Address::SocketAddress("[::ffff:1.2.3.4]:80".parse().unwrap())), "1.2.3.4:80".parse::<SocketAddr>().unwrap().into());
-        assert_eq!(t(Address::DomainNameAddress("example.com".into(), 80)), Target::domain("example.com", 80));
+        assert_eq!(t(Address::DomainNameAddress("example.com".into(), 80)), Target::domain("example.com", 80).unwrap());
         assert!(to_target(Address::DomainNameAddress(String::new(), 80)).is_err());
     }
 

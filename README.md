@@ -8,10 +8,10 @@ Rust 实现的隧道协议 SDK，服务端和客户端共用。只含协议本�
 
 | 模块 | 内容 |
 |---|---|
-| `anytls` | AnyTLS v2：帧格式、握手 Settings、padding 方案、服务端会话 |
+| `anytls` | AnyTLS v2：认证头、帧格式、握手 Settings、padding 方案、服务端会话 |
 | `ss` | Shadowsocks 2022（SIP022）：服务端多用户（EIH）、TCP 握手、UDP 单包加解密与防重放窗口、客户端 |
 | `uot` | UDP over TCP |
-| `addr` | SOCKS 风格的目标地址编解码 |
+| `addr` | 目标地址（域名在构造时校验，编码时不会截断）和 SOCKS 风格的编解码 |
 
 AnyTLS 服务端会话已与 [sing-anytls](https://github.com/anytls/sing-anytls) 客户端互通验证。
 
@@ -23,6 +23,8 @@ AnyTLS 服务端会话已与 [sing-anytls](https://github.com/anytls/sing-anytls
 
 SDK 只处理协议本身：AnyTLS 的输入是 TLS 解密之后的字节流，SS 的输入是使用方收到的字节流或 UDP 包。TLS、监听、套接字、路由、计量都由使用方实现。
 
+认证也是这样分：SDK 负责线上格式（AnyTLS 认证头的拆解、SS 的 EIH 用户识别），按密码哈希或 PSK 找到哪个用户、认不出时怎么回应，由使用方决定。
+
 ## 兼容
 
 - 与标准 AnyTLS v2 客户端、服务端保持兼容，不改帧格式。
@@ -32,7 +34,7 @@ SDK 只处理协议本身：AnyTLS 的输入是 TLS 解密之后的字节流，S
 
 ```toml
 [dependencies]
-tunnel-proto = { git = "https://github.com/0xUnixIO/tunnel-proto", tag = "v0.1.0" }
+tunnel-proto = { git = "https://github.com/0xUnixIO/tunnel-proto", tag = "v0.2.0" }
 ```
 
 本地联调时，可以在使用方的 `.cargo/config.toml` 里指向本地目录：
@@ -51,6 +53,10 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
+
+## 版本
+
+发布后的 tag 不再移动；改动记在 [CHANGELOG](CHANGELOG.md)。
 
 ## 许可证
 

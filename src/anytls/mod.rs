@@ -5,8 +5,19 @@ pub mod server;
 
 use std::collections::HashMap;
 
+use sha2::{Digest, Sha256};
+
+/// 帧头：命令 1 字节，流号 4 字节，负载长度 2 字节。
 pub const HEADER: usize = 7;
 pub const MAX_PAYLOAD: usize = u16::MAX as usize;
+
+/// 连接开头的认证头：sha256(密码) 32 字节，加 2 字节的填充长度，随后是这么多字节的填充。
+pub const AUTH_LEN: usize = 34;
+
+/// 认证头里的密码哈希。
+pub fn password_hash(password: &str) -> [u8; 32] {
+    Sha256::digest(password.as_bytes()).into()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -31,6 +42,7 @@ impl Cmd {
     }
 }
 
+/// 写帧头。`len` 不能超过 [`MAX_PAYLOAD`]，更长的数据要拆成多帧。
 pub fn put_header(out: &mut [u8], cmd: Cmd, stream: u32, len: usize) {
     debug_assert!(len <= MAX_PAYLOAD);
     out[0] = cmd as u8;

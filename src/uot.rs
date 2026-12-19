@@ -7,6 +7,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::addr::{self, Host, Target};
 
+/// 来源是 IP 时包头最长的字节数：地址（类型 1 + IPv6 16 + 端口 2）加长度 2。
+/// 服务端回包的来源总是 IP，按这个长度给包头留位置即可。
+pub const MAX_IP_HEADER: usize = 1 + 16 + 2 + 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Version {
     V1,
@@ -58,7 +62,7 @@ mod tests {
 
     #[tokio::test]
     async fn packet_round_trip() {
-        let t = Target::domain("dns.example", 53);
+        let t = Target::domain("dns.example", 53).unwrap();
         for fixed in [None, Some(&t)] {
             let mut b = Vec::new();
             put_packet_header(&mut b, fixed.is_none().then_some(&t), 3);
@@ -70,8 +74,16 @@ mod tests {
     }
 
     #[test]
+    fn ip_header_fits_the_reserved_room() {
+        let v6: Target = "[2606:4700::1]:53".parse::<std::net::SocketAddr>().unwrap().into();
+        let mut b = Vec::new();
+        put_packet_header(&mut b, Some(&v6), 0);
+        assert_eq!(b.len(), MAX_IP_HEADER);
+    }
+
+    #[test]
     fn detects_magic_domains() {
-        assert_eq!(detect(&Target::domain("sp.v2.udp-over-tcp.arpa", 0)), Some(Version::V2));
-        assert_eq!(detect(&Target::domain("example.com", 0)), None);
+        assert_eq!(detect(&Target::domain("sp.v2.udp-over-tcp.arpa", 0).unwrap()), Some(Version::V2));
+        assert_eq!(detect(&Target::domain("example.com", 0).unwrap()), None);
     }
 }
