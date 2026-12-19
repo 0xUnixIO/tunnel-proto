@@ -139,7 +139,7 @@ impl<U: Clone> Server<U> {
     /// 返回成功不代表不是重放，还要过会话的 [`ReplayWindow`]。
     pub fn decode_udp(&self, buf: &mut [u8]) -> io::Result<UdpRequest<U>> {
         let cfg = &self.config;
-        let (len, a, ctrl) = crypto_io::decrypt_client_payload(server_ctx(), cfg.method(), cfg.key(), buf, cfg.user_manager())
+        let (len, a, ctrl) = aligned(buf, |b| crypto_io::decrypt_client_payload(server_ctx(), cfg.method(), cfg.key(), b, cfg.user_manager()))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         let ctrl = ctrl.ok_or_else(|| addr::invalid("missing session header"))?;
         let identity = ctrl.user.as_ref().ok_or_else(|| addr::invalid("no user identity"))?;
@@ -243,7 +243,7 @@ impl UdpClient {
     /// 不属于本会话的包、重放的包都返回错误，丢掉即可。服务端换了会话号（比如重启过）时，从新会话重新计数。
     pub fn decode(&mut self, buf: &mut [u8]) -> io::Result<(Target, usize)> {
         let cfg = &self.config;
-        let (len, a, ctrl) = crypto_io::decrypt_server_payload(client_ctx(), cfg.method(), cfg.key(), buf)
+        let (len, a, ctrl) = aligned(buf, |b| crypto_io::decrypt_server_payload(client_ctx(), cfg.method(), cfg.key(), b))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         let ctrl = ctrl.ok_or_else(|| addr::invalid("missing session header"))?;
         if ctrl.client_session_id != self.ctrl.client_session_id {
@@ -322,6 +322,23 @@ impl ReplayWindow {
         let (w, m) = Self::slot(id);
         self.bits[w] &= !m;
     }
+}
+
+/// 在 8 字节对齐的缓冲区上原地解密 UDP 包。
+///
+/// shadowsocks crate 解包时把包开头的 8 字节直接当 `u64` 读，缓冲区没对齐就是未定义行为
+/// （调试版直接崩）。调用方的缓冲区没对齐时（比如前面去掉了一段转发头），拷到对齐的临时区解完再拷回。
+fn aligned<T>(buf: &mut [u8], decrypt: impl FnOnce(&mut [u8]) -> T) -> T {
+    if buf.as_ptr().align_offset(8) == 0 {
+        return decrypt(buf);
+    }
+    let mut tmp = vec![0u8; buf.len() + 7];
+    let at = tmp.as_ptr().align_offset(8);
+    let t = &mut tmp[at..at + buf.len()];
+    t.copy_from_slice(buf);
+    let out = decrypt(t);
+    buf.copy_from_slice(t);
+    out
 }
 
 /// 防重放记录（盐）要跨连接共享，所以每种角色整个进程共用一份。
@@ -475,6 +492,29 @@ mod tests {
         let mut buf = out.to_vec();
         let (_, n) = cli.decode(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"second");
+    }
+
+    /// 调用方的缓冲区没按 8 字节对齐（比如前面去掉了一段 PROXY 头）也能解，不触发未定义行为。
+    #[test]
+    fn udp_decodes_from_unaligned_buffers() {
+        let srv = server();
+        let mut cli = client(10).udp();
+        let target: Target = "1.2.3.4:53".parse::<SocketAddr>().unwrap().into();
+        let mut pkt = BytesMut::new();
+        cli.encode(&target, b"query", &mut pkt);
+        let mut buf = vec![0u8; pkt.len() + 8];
+        let off = 1 + buf.as_ptr().align_offset(8);
+        buf[off..off + pkt.len()].copy_from_slice(&pkt);
+        let req = srv.decode_udp(&mut buf[off..off + pkt.len()]).unwrap();
+        assert_eq!(&buf[off..off + req.len], b"query");
+
+        let mut out = BytesMut::new();
+        srv.udp_reply(&req).encode(&target, b"answer", &mut out);
+        let mut buf = vec![0u8; out.len() + 8];
+        let off = 1 + buf.as_ptr().align_offset(8);
+        buf[off..off + out.len()].copy_from_slice(&out);
+        let (_, n) = cli.decode(&mut buf[off..off + out.len()]).unwrap();
+        assert_eq!(&buf[off..off + n], b"answer");
     }
 
     #[test]

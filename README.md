@@ -34,7 +34,7 @@ SDK 只处理协议本身：AnyTLS 的输入是 TLS 解密之后的字节流，S
 
 ```toml
 [dependencies]
-tunnel-proto = { git = "https://github.com/0xUnixIO/tunnel-proto", tag = "v0.2.0" }
+tunnel-proto = { git = "https://github.com/0xUnixIO/tunnel-proto", tag = "v0.2.1" }
 ```
 
 本地联调时，可以在使用方的 `.cargo/config.toml` 里指向本地目录：
