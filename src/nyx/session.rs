@@ -1,7 +1,7 @@
 //! Nyx 异步会话（TLS Exporter 信道绑定 + 动态掩码变长微帧头）。
 
 use bytes::{Buf, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 use super::{
     Error, FLAG_DATA, FLAG_FIN, FLAG_NOISE, HandshakeConfig, HeaderMasks, MAX_HEADER_LEN, MAX_HTTP_HEADER_LEN, MAX_PAYLOAD_LEN, PaddingPolicy, ReplayCache,
@@ -229,6 +229,162 @@ where
 
     pub fn into_inner(self) -> S {
         self.io
+    }
+
+    /// 拆分为独立的读写半部，供全双工转发使用。
+    pub fn into_split(self) -> (NyxReader<ReadHalf<S>>, NyxWriter<WriteHalf<S>>) {
+        let (r, w) = tokio::io::split(self.io);
+        let reader = NyxReader {
+            io: r,
+            rx_mask: self.masks.rx,
+            rx_last_stream: self.rx_last_stream,
+            awaiting_http_resp: self.awaiting_http_resp,
+            rx_pending: self.rx_pending,
+            frame_buf: self.frame_buf,
+        };
+        let writer = NyxWriter {
+            io: w,
+            tx_mask: self.masks.tx,
+            padding: self.padding,
+            tx_last_stream: self.tx_last_stream,
+            tx_frames: self.tx_frames,
+            tx_payload_bytes: self.tx_payload_bytes,
+            write_buf: self.write_buf,
+        };
+        (reader, writer)
+    }
+}
+
+pub struct NyxReader<R> {
+    io: R,
+    rx_mask: blake3::OutputReader,
+    rx_last_stream: Option<u32>,
+    awaiting_http_resp: bool,
+    rx_pending: BytesMut,
+    frame_buf: BytesMut,
+}
+
+impl<R: AsyncRead + Unpin> NyxReader<R> {
+    pub async fn recv(&mut self) -> Result<Frame<'_>, Error> {
+        if self.awaiting_http_resp {
+            loop {
+                if let Some(pos) = find_header_end(&self.rx_pending) {
+                    self.rx_pending.advance(pos);
+                    break;
+                }
+                if self.rx_pending.len() >= MAX_HTTP_HEADER_LEN {
+                    return Err(Error::InvalidFrame("http response header too large"));
+                }
+                let prev = self.rx_pending.len();
+                self.rx_pending.resize(prev + 256, 0);
+                let n = self.io.read(&mut self.rx_pending[prev..]).await?;
+                self.rx_pending.truncate(prev + n);
+                if n == 0 {
+                    return Err(Error::Io(std::io::ErrorKind::UnexpectedEof.into()));
+                }
+            }
+            self.awaiting_http_resp = false;
+        }
+
+        loop {
+            let mut b0_buf = [0u8; 1];
+            self.read_exact_buffered(&mut b0_buf).await?;
+            let mut m0 = [0u8; 1];
+            self.rx_mask.fill(&mut m0);
+            let b0 = b0_buf[0] ^ m0[0];
+
+            let rem = remaining_header_len(b0);
+            let mut rest = [0u8; MAX_HEADER_LEN - 1];
+            if rem > 0 {
+                self.read_exact_buffered(&mut rest[..rem]).await?;
+                let mut m_rest = [0u8; MAX_HEADER_LEN - 1];
+                self.rx_mask.fill(&mut m_rest[..rem]);
+                for (b, m) in rest[..rem].iter_mut().zip(&m_rest[..rem]) {
+                    *b ^= *m;
+                }
+            }
+
+            let (flags, pad_len, payload_len, stream_id) = decode_micro_header(b0, &rest[..rem], &mut self.rx_last_stream)?;
+            let body_len = payload_len + pad_len;
+            self.frame_buf.resize(body_len, 0);
+            if body_len > 0 {
+                self.read_exact_buffered_into_frame(body_len).await?;
+            }
+            if flags == FLAG_NOISE {
+                continue;
+            }
+            return Ok(Frame { stream_id, flags, payload: &self.frame_buf[..payload_len] });
+        }
+    }
+
+    async fn read_exact_buffered(&mut self, dst: &mut [u8]) -> Result<(), Error> {
+        let from_buf = dst.len().min(self.rx_pending.len());
+        if from_buf > 0 {
+            dst[..from_buf].copy_from_slice(&self.rx_pending[..from_buf]);
+            self.rx_pending.advance(from_buf);
+        }
+        if from_buf < dst.len() {
+            self.io.read_exact(&mut dst[from_buf..]).await?;
+        }
+        Ok(())
+    }
+
+    async fn read_exact_buffered_into_frame(&mut self, total: usize) -> Result<(), Error> {
+        let from_buf = total.min(self.rx_pending.len());
+        if from_buf > 0 {
+            self.frame_buf[..from_buf].copy_from_slice(&self.rx_pending[..from_buf]);
+            self.rx_pending.advance(from_buf);
+        }
+        if from_buf < total {
+            self.io.read_exact(&mut self.frame_buf[from_buf..total]).await?;
+        }
+        Ok(())
+    }
+}
+
+pub struct NyxWriter<W> {
+    io: W,
+    tx_mask: blake3::OutputReader,
+    padding: PaddingPolicy,
+    tx_last_stream: Option<u32>,
+    tx_frames: u32,
+    tx_payload_bytes: u64,
+    write_buf: BytesMut,
+}
+
+impl<W: AsyncWrite + Unpin> NyxWriter<W> {
+    pub async fn send_data(&mut self, stream_id: u32, data: &[u8]) -> Result<(), Error> {
+        if data.is_empty() {
+            return self.send_raw(stream_id, FLAG_DATA, &[]).await;
+        }
+        for chunk in data.chunks(MAX_PAYLOAD_LEN) {
+            self.send_raw(stream_id, FLAG_DATA, chunk).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn send_fin(&mut self, stream_id: u32) -> Result<(), Error> {
+        self.send_raw(stream_id, FLAG_FIN, &[]).await
+    }
+
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        self.io.flush().await?;
+        Ok(())
+    }
+
+    pub async fn shutdown(&mut self) -> Result<(), Error> {
+        self.io.shutdown().await?;
+        Ok(())
+    }
+
+    async fn send_raw(&mut self, stream_id: u32, flags: u8, payload: &[u8]) -> Result<(), Error> {
+        let pad_len = self.padding.pad_len(self.tx_frames, self.tx_payload_bytes);
+        self.tx_frames = self.tx_frames.saturating_add(1);
+        self.tx_payload_bytes = self.tx_payload_bytes.saturating_add(payload.len() as u64);
+
+        encode_micro_frame(&mut self.tx_mask, &mut self.tx_last_stream, stream_id, flags, payload, pad_len, &mut self.write_buf)?;
+        self.io.write_all(&self.write_buf).await?;
+        Ok(())
     }
 }
 

@@ -4,6 +4,8 @@
 
 pub mod addr;
 pub mod anytls;
+#[cfg(feature = "ffi")]
+pub mod ffi;
 pub mod nyx;
 pub mod ss;
 pub mod uot;

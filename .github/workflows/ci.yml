@@ -3,7 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+
+permissions:
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,11 +32,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Linux'
         run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --all-targets --features ffi --locked -- -D warnings
+      - run: cargo test --features ffi --locked
       # iOS 构建跟在 macOS 测试后面，只占一台机器
       - if: runner.os == 'macOS'
         run: |
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          cargo build --lib --locked --target aarch64-apple-ios
-          cargo build --lib --locked --target aarch64-apple-ios-sim
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
+          ./scripts/build-xcframework.sh
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TunnelProto.xcframework
+          path: dist/TunnelProto.xcframework.zip
+      - if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/TunnelProto.xcframework.zip

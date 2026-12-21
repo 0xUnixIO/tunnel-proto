@@ -7,6 +7,13 @@ description = "隧道协议 SDK：AnyTLS、Shadowsocks 2022、UoT，服务端与
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/0xUnixIO/tunnel-proto"
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = []
+ffi = []
+
 [dependencies]
 base64 = "0.22"
 blake3 = "1.8"
