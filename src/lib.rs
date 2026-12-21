@@ -8,4 +8,5 @@ pub mod anytls;
 pub mod ffi;
 pub mod nyx;
 pub mod ss;
+pub mod tsubasa;
 pub mod uot;

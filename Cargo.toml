@@ -13,16 +13,35 @@ crate-type = ["rlib", "staticlib"]
 [features]
 default = []
 ffi = []
+cli = ["dep:clap", "dep:tracing", "dep:tracing-subscriber", "tokio/rt-multi-thread", "tokio/signal"]
+
+[[bin]]
+name = "tsubasa-client"
+path = "src/bin/tsubasa_client.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "tsubasa-server"
+path = "src/bin/tsubasa_server.rs"
+required-features = ["cli"]
 
 [dependencies]
+argon2 = "0.5"
+aws-lc-rs = "1"
 base64 = "0.22"
 blake3 = "1.8"
 bytes = "1"
+clap = { version = "4", features = ["derive", "env"], optional = true }
+hkdf = "0.12"
 md-5 = "0.10"
+ml-kem = { version = "0.2", features = ["deterministic"] }
 rand = "0.10"
 sha2 = "0.10"
 shadowsocks = { version = "1.25", default-features = false, features = ["aead-cipher-2022"] }
-tokio = { version = "1", features = ["io-util", "sync", "time", "macros", "rt"] }
+tokio = { version = "1", features = ["io-util", "net", "sync", "time", "macros", "rt"] }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
