@@ -507,14 +507,14 @@ impl SessionCore {
                 pq.rx_fec.insert_repair(1, n as u16, (KEM_CHUNK_LEN + 2) as u16, seed, data);
             }
             // 检查是否集齐所有 n 个分片
-            if let Some(ek) = Self::collect_kem_payload(&mut pq.rx_fec, 1, n as usize, MLKEM_EK_LEN) {
-                if let Some((ct, ss)) = mlkem_encapsulate(&ek) {
-                    let (k_c2s, k_s2c) = derive_pq_keys(&pq.chain, &ss, &ek, &ct);
-                    self.tx_aead[1] = Some(CachedAeadKey::new(&k_s2c));
-                    self.rx_aead[1] = Some(CachedAeadKey::new(&k_c2s));
-                    pq.ct_bytes = Some(ct);
-                    return self.build_pq_flight();
-                }
+            if let Some(ek) = Self::collect_kem_payload(&mut pq.rx_fec, 1, n as usize, MLKEM_EK_LEN)
+                && let Some((ct, ss)) = mlkem_encapsulate(&ek)
+            {
+                let (k_c2s, k_s2c) = derive_pq_keys(&pq.chain, &ss, &ek, &ct);
+                self.tx_aead[1] = Some(CachedAeadKey::new(&k_s2c));
+                self.rx_aead[1] = Some(CachedAeadKey::new(&k_c2s));
+                pq.ct_bytes = Some(ct);
+                return self.build_pq_flight();
             }
         } else if pq.is_client && (kind == 3 || kind == 4) {
             if kind == 3 {
@@ -522,18 +522,17 @@ impl SessionCore {
             } else {
                 pq.rx_fec.insert_repair(2, n as u16, (KEM_CHUNK_LEN + 2) as u16, seed, data);
             }
-            if let Some(ct) = Self::collect_kem_payload(&mut pq.rx_fec, 2, n as usize, MLKEM_CT_LEN) {
-                if let (Some(dk), Some(ek)) = (&pq.dk, &pq.ek_bytes)
-                    && let Some(ss) = mlkem_decapsulate(dk, &ct)
-                {
-                    let (k_c2s, k_s2c) = derive_pq_keys(&pq.chain, &ss, ek, &ct);
-                    self.tx_aead[1] = Some(CachedAeadKey::new(&k_c2s));
-                    self.rx_aead[1] = Some(CachedAeadKey::new(&k_s2c));
-                    self.tx_phase = 1;
-                    pq.completed = true;
-                    // 发送 phase 1 的首个 KEEPALIVE 通知服务端切换完成
-                    return vec![self.seal_frame(0, &Frame::Keepalive(KeepaliveKind::Empty))];
-                }
+            if let Some(ct) = Self::collect_kem_payload(&mut pq.rx_fec, 2, n as usize, MLKEM_CT_LEN)
+                && let (Some(dk), Some(ek)) = (&pq.dk, &pq.ek_bytes)
+                && let Some(ss) = mlkem_decapsulate(dk, &ct)
+            {
+                let (k_c2s, k_s2c) = derive_pq_keys(&pq.chain, &ss, ek, &ct);
+                self.tx_aead[1] = Some(CachedAeadKey::new(&k_c2s));
+                self.rx_aead[1] = Some(CachedAeadKey::new(&k_s2c));
+                self.tx_phase = 1;
+                pq.completed = true;
+                // 发送 phase 1 的首个 KEEPALIVE 通知服务端切换完成
+                return vec![self.seal_frame(0, &Frame::Keepalive(KeepaliveKind::Empty))];
             }
         } else if !pq.is_client && kind == 5 {
             // 客户端请求更多 ct 修复包
@@ -585,14 +584,13 @@ impl SessionCore {
         if let Some(pq) = &mut self.pq
             && !pq.completed
             && pq.last_tx.elapsed() >= Duration::from_millis(350)
+            && pq.is_client
         {
-            if pq.is_client {
-                pq.nack_idx = pq.nack_idx.wrapping_add(1);
-                let idx = pq.nack_idx;
-                pq.last_tx = Instant::now();
-                outgoing.extend(self.build_pq_flight());
-                outgoing.push(self.seal_kem_frame(0, &Frame::Kem { kind: 5, n: 0, index: idx, seed: 0, data: Vec::new() }));
-            }
+            pq.nack_idx = pq.nack_idx.wrapping_add(1);
+            let idx = pq.nack_idx;
+            pq.last_tx = Instant::now();
+            outgoing.extend(self.build_pq_flight());
+            outgoing.push(self.seal_kem_frame(0, &Frame::Kem { kind: 5, n: 0, index: idx, seed: 0, data: Vec::new() }));
         }
 
         if self.last_periodic.elapsed() < Duration::from_millis(100) {
@@ -613,8 +611,9 @@ impl SessionCore {
         let epoch = self.paths.epoch;
         let mut acks_to_send = Vec::new();
         for p in &mut self.paths.paths {
-            if p.ack_needed && p.rx_last_at.is_some() {
-                let rx_at = p.rx_last_at.unwrap();
+            if p.ack_needed
+                && let Some(rx_at) = p.rx_last_at
+            {
                 let received_at = rx_at.duration_since(epoch).as_micros() as u64;
                 let held = rx_at.elapsed().as_micros().min(u32::MAX as u128) as u32;
                 acks_to_send.push((p.id, Frame::Ack { path: p.id, counter: p.rx_last_counter, packets: p.rx_packets, bytes: p.rx_bytes, received_at, held }));
@@ -711,10 +710,10 @@ impl TsubasaClient {
         let keys = keys_opt.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "tsubasa handshake timed out"))?;
         let mut core_state = SessionCore::new(true, keys, server_addr, cfg);
         // 初始化客户端多路径
-        for pid in 1..num_paths {
-            core_state.paths.paths[pid].peer_addr = Some(server_addr);
-            core_state.paths.paths[pid].local_socket_idx = pid;
-            core_state.paths.paths[pid].active = true;
+        for (pid, path) in core_state.paths.paths.iter_mut().enumerate().take(num_paths).skip(1) {
+            path.peer_addr = Some(server_addr);
+            path.local_socket_idx = pid;
+            path.active = true;
         }
         let pq_flight = core_state.build_pq_flight();
         let ports_query = core_state.seal_frame(0, &Frame::PortsQuery { carry: num_paths as u8 });

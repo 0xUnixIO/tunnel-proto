@@ -136,10 +136,10 @@ async fn main() -> std::io::Result<()> {
         loop {
             match client_rx.recv().await {
                 Ok(data) => {
-                    if let Some(target) = *peer_r.lock().await {
-                        if let Err(e) = local_tx.send_to(&data, target).await {
-                            error!("local udp send error: {e}");
-                        }
+                    if let Some(target) = *peer_r.lock().await
+                        && let Err(e) = local_tx.send_to(&data, target).await
+                    {
+                        error!("local udp send error: {e}");
                     }
                 }
                 Err(e) => {

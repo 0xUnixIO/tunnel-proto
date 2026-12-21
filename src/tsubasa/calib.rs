@@ -21,6 +21,11 @@ enum Phase {
     Done,
 }
 
+/// 一组探测请求：`(round, [(size, count)])`。
+pub type ProbeRequest = (u32, Vec<(u16, u8)>);
+/// 校准器单步输出：`(待发送探测请求, 校准完成结果)`。
+pub type CalibStep = (Option<ProbeRequest>, Option<CalibResult>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CalibResult {
     pub low: u16,
@@ -77,8 +82,8 @@ impl Calibrator {
     }
 
     /// 若超时未收到足够回复，重试或推进状态机。
-    /// 返回 `Some((round, probes))` 表示需发送新探测请求，或 `Ok(Some(CalibResult))` 表示探测完成。
-    pub fn poll(&mut self) -> (Option<(u32, Vec<(u16, u8)>)>, Option<CalibResult>) {
+    /// 返回 `Some((round, probes))` 表示需发送新探测请求，或 `Some(CalibResult)` 表示探测完成。
+    pub fn poll(&mut self) -> CalibStep {
         if matches!(self.phase, Phase::Idle) {
             return (self.start(), None);
         }
@@ -111,7 +116,7 @@ impl Calibrator {
     }
 
     /// 收到一个 `PROBE(round, size)` 响应。
-    pub fn on_probe(&mut self, round: u32, size: u16) -> (Option<(u32, Vec<(u16, u8)>)>, Option<CalibResult>) {
+    pub fn on_probe(&mut self, round: u32, size: u16) -> CalibStep {
         if round != self.round || matches!(self.phase, Phase::Idle | Phase::Done) {
             return (None, None);
         }
@@ -157,7 +162,7 @@ impl Calibrator {
         Some((self.round, probes))
     }
 
-    fn advance(&mut self) -> (Option<(u32, Vec<(u16, u8)>)>, Option<CalibResult>) {
+    fn advance(&mut self) -> CalibStep {
         match self.phase {
             Phase::Coarse => {
                 let mut status: BTreeMap<u16, bool> = BTreeMap::new();

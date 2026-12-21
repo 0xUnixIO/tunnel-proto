@@ -118,8 +118,11 @@ pub fn parse_handshake_init(psk: &[u8; 32], pkt: &[u8], now_secs: u64) -> Option
     Some(ParsedInit { eph_c_pk, timestamp, min_ver, max_ver, capabilities })
 }
 
+/// 无共同版本时的拒绝响应：`(min_ver, max_ver, packet)`。
+pub type HandshakeRefusal = (u8, u8, Vec<u8>);
+
 /// 服务端构造 Handshake-response 并派生会话密钥。
-pub fn build_handshake_response(psk: &[u8; 32], init: &ParsedInit, server_caps: u64, session_id: u32) -> Result<(SessionKeys, Vec<u8>), (u8, u8, Vec<u8>)> {
+pub fn build_handshake_response(psk: &[u8; 32], init: &ParsedInit, server_caps: u64, session_id: u32) -> Result<(SessionKeys, Vec<u8>), HandshakeRefusal> {
     let common_min = init.min_ver.max(PROTOCOL_VERSION);
     let common_max = init.max_ver.min(PROTOCOL_VERSION);
     if common_min > common_max {
@@ -212,6 +215,7 @@ pub fn parse_handshake_response(psk: &[u8; 32], pending: &PendingHandshake, pkt:
     Some(derive_session_keys(psk, &pending.eph_c_sk, &eph_s_pk, &pending.eph_c_pk, &eph_s_pk, version, negotiated_caps, session_id))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_session_keys(
     psk: &[u8; 32],
     own_sk: &StaticSecret,

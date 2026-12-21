@@ -17,14 +17,14 @@ static GF: LazyLock<GfTables> = LazyLock::new(|| {
     let mut mul = [[0u8; 256]; 256];
     let mut inv = [0u8; 256];
 
-    for a in 0..256usize {
-        for b in 0..256usize {
-            mul[a][b] = gf_mul_slow(a as u8, b as u8);
+    for (a, row) in mul.iter_mut().enumerate() {
+        for (b, cell) in row.iter_mut().enumerate() {
+            *cell = gf_mul_slow(a as u8, b as u8);
         }
     }
-    for a in 1..256usize {
-        for b in 1..256usize {
-            if mul[a][b] == 1 {
+    for (a, row) in mul.iter().enumerate().skip(1) {
+        for (b, &val) in row.iter().enumerate().skip(1) {
+            if val == 1 {
                 inv[a] = b as u8;
                 break;
             }
@@ -71,9 +71,9 @@ pub fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
     let dst = &mut dst[..len];
     let src = &src[..len];
     if coeff == 1 {
-        let mut d_chunks = dst.chunks_exact_mut(8);
-        let mut s_chunks = src.chunks_exact(8);
-        for (d, s) in d_chunks.by_ref().zip(s_chunks.by_ref()) {
+        let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
+        let (s_chunks, s_rem) = src.as_chunks::<8>();
+        for (d, s) in d_chunks.iter_mut().zip(s_chunks.iter()) {
             d[0] ^= s[0];
             d[1] ^= s[1];
             d[2] ^= s[2];
@@ -83,15 +83,15 @@ pub fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
             d[6] ^= s[6];
             d[7] ^= s[7];
         }
-        for (d, &s) in d_chunks.into_remainder().iter_mut().zip(s_chunks.remainder().iter()) {
+        for (d, &s) in d_rem.iter_mut().zip(s_rem.iter()) {
             *d ^= s;
         }
         return;
     }
     let row = &GF.mul[coeff as usize];
-    let mut d_chunks = dst.chunks_exact_mut(8);
-    let mut s_chunks = src.chunks_exact(8);
-    for (d, s) in d_chunks.by_ref().zip(s_chunks.by_ref()) {
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
+    let (s_chunks, s_rem) = src.as_chunks::<8>();
+    for (d, s) in d_chunks.iter_mut().zip(s_chunks.iter()) {
         d[0] ^= row[s[0] as usize];
         d[1] ^= row[s[1] as usize];
         d[2] ^= row[s[2] as usize];
@@ -101,7 +101,7 @@ pub fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
         d[6] ^= row[s[6] as usize];
         d[7] ^= row[s[7] as usize];
     }
-    for (d, &s) in d_chunks.into_remainder().iter_mut().zip(s_chunks.remainder().iter()) {
+    for (d, &s) in d_rem.iter_mut().zip(s_rem.iter()) {
         *d ^= row[s as usize];
     }
 }
@@ -158,6 +158,13 @@ pub fn make_repair(sources: &[Vec<u8>], seed: u32) -> (usize, Vec<u8>) {
     (e, coded)
 }
 
+/// 修复符号列表：`[(seed, coded)]`。
+pub type RepairList = Vec<(u32, Vec<u8>)>;
+/// 已关闭 generation 的 FEC 输出：`(generation, k, e, repairs)`。
+pub type FlushedGen = (u32, u16, u16, RepairList);
+/// HARQ 额外修复包输出：`(k, e, repairs)`。
+pub type ExtraRepairs = (u16, u16, RepairList);
+
 /// 单个 generation 的编码器（发送端）与 HARQ 源包缓存。
 pub struct FecEncoder {
     generation: u32,
@@ -197,7 +204,7 @@ impl FecEncoder {
 
     /// 关闭当前 generation 并生成 `num_repairs` 个修复包。
     /// 返回 `(generation, k, e, Vec<(seed, coded)>)`。
-    pub fn flush(&mut self, num_repairs: usize) -> Option<(u32, u16, u16, Vec<(u32, Vec<u8>)>)> {
+    pub fn flush(&mut self, num_repairs: usize) -> Option<FlushedGen> {
         if self.sources.is_empty() {
             return None;
         }
@@ -228,7 +235,7 @@ impl FecEncoder {
     }
 
     /// 响应 HARQ NACK：为指定 generation 生成 `count` 个未使用过 seed 的新修复包。
-    pub fn extra_repairs(&mut self, generation: u32, count: usize) -> Option<(u16, u16, Vec<(u32, Vec<u8>)>)> {
+    pub fn extra_repairs(&mut self, generation: u32, count: usize) -> Option<ExtraRepairs> {
         let mut seeds = Vec::with_capacity(count);
         for _ in 0..count {
             seeds.push(self.alloc_seed());
@@ -328,21 +335,15 @@ impl RxGeneration {
         // GF(256) 高斯-约旦消元
         let mut pivot_row = 0;
         for col in 0..m {
-            let mut found = None;
-            for r in pivot_row..rows.len() {
-                if rows[r].0[col] != 0 {
-                    found = Some(r);
-                    break;
-                }
-            }
+            let found = rows.iter().enumerate().skip(pivot_row).find(|(_, (coeffs, _))| coeffs[col] != 0).map(|(r, _)| r);
             let Some(pr) = found else {
                 return Vec::new(); // 秩不足，等待更多修复包
             };
             rows.swap(pivot_row, pr);
             let inv_p = gf_inv(rows[pivot_row].0[col]);
             if inv_p != 1 {
-                for c in col..m {
-                    rows[pivot_row].0[c] = gf_mul(rows[pivot_row].0[c], inv_p);
+                for c in &mut rows[pivot_row].0[col..m] {
+                    *c = gf_mul(*c, inv_p);
                 }
                 for b in &mut rows[pivot_row].1 {
                     *b = gf_mul(*b, inv_p);
