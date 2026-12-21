@@ -211,7 +211,7 @@ async fn bench_ss2022(label: &str) {
     let usr_key = ss::key(method, usr_b64).unwrap();
     let srv = ss::Server::new(method, srv_b64, [(usr_key, "bench")]).unwrap();
     let cli = ss::Client::new(method, &format!("{srv_b64}:{usr_b64}")).unwrap();
-    let target = Target::domain("example.com", 443);
+    let target = Target::domain("example.com", 443).unwrap();
 
     let (c_io, s_io) = duplex(DUPLEX_BUF);
     let payload = vec![0x5Au8; CHUNK_SIZE];
