@@ -4,11 +4,13 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rand::RngExt;
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc};
+use tokio::task::AbortHandle;
 
 use super::calib::Calibrator;
 use super::crypto::{CAP_PQ, CachedAeadKey, HandshakeReplayCache, PACKET_OVERHEAD, derive_psk, unix_now_secs, unpack_counter};
@@ -858,12 +860,26 @@ struct ServerSessionEntry {
 }
 
 /// Tsubasa 多客户端、多端口 UDP 服务端。
+/// 丢弃时停掉收包任务和全部会话：会话流随即结束（`recv` 返回 `None`），
+/// 应用手里的 `TsubasaServerStream` 也都放掉后，监听端口随之释放，可以立刻用新配置重新绑定。
 pub struct TsubasaServer {
     rx_accept: Mutex<mpsc::Receiver<TsubasaServerStream>>,
+    closed: Arc<AtomicBool>,
+    recv_tasks: Vec<AbortHandle>,
+}
+
+impl Drop for TsubasaServer {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+        for t in &self.recv_tasks {
+            t.abort();
+        }
+    }
 }
 
 impl TsubasaServer {
     /// 绑定一个或多个 UDP 监听地址（支持端口范围如 `:15300-15307`）。
+    /// 配置（PSK、混淆等）在绑定时固定；要换配置，丢弃旧服务端后重新绑定。
     pub async fn bind(listen_addrs: Vec<SocketAddr>, cfg: TsubasaConfig) -> io::Result<Self> {
         if listen_addrs.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "at least one listen address required"));
@@ -880,8 +896,11 @@ impl TsubasaServer {
         let replay = Arc::new(Mutex::new(HandshakeReplayCache::new()));
         let obfs = cfg.obfs.then(|| Obfuscator::new(&cfg.psk, cfg.prefix_style));
         let (tx_accept, rx_accept) = mpsc::channel(128);
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut recv_tasks = Vec::with_capacity(sockets.len());
 
         for sock_idx in 0..sockets.len() {
+            let closed_c = closed.clone();
             let sockets_c = sockets.clone();
             let sessions_c = sessions.clone();
             let replay_c = replay.clone();
@@ -890,7 +909,7 @@ impl TsubasaServer {
             let ports_c = ports.clone();
             let tx_accept_c = tx_accept.clone();
 
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 let mut rbuf = vec![0u8; 4096];
                 loop {
                     let Ok((n, from)) = sockets_c[sock_idx].recv_from(&mut rbuf).await else {
@@ -947,10 +966,16 @@ impl TsubasaServer {
                                 let core_p = core_arc.clone();
                                 let sockets_p = sockets_c.clone();
                                 let sessions_p = sessions_c.clone();
+                                let closed_p = closed_c.clone();
                                 tokio::spawn(async move {
                                     let mut interval = tokio::time::interval(Duration::from_millis(10));
                                     loop {
                                         interval.tick().await;
+                                        // 服务端已丢弃：结束会话，放掉套接字
+                                        if closed_p.load(Ordering::Relaxed) {
+                                            sessions_p.lock().await.remove(&sid);
+                                            return;
+                                        }
                                         let (deliveries, outgoing, expired) = {
                                             let mut g = core_p.lock().await;
                                             let (d, o) = g.poll_periodic();
@@ -1027,9 +1052,10 @@ impl TsubasaServer {
                     }
                 }
             });
+            recv_tasks.push(task.abort_handle());
         }
 
-        Ok(Self { rx_accept: Mutex::new(rx_accept) })
+        Ok(Self { rx_accept: Mutex::new(rx_accept), closed, recv_tasks })
     }
 
     /// 等待并接受下一个通过认证的客户端会话。

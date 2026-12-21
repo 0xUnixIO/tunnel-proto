@@ -233,3 +233,52 @@ async fn test_e2e_udp_tunnel_with_pq_fec_obfs() {
 
     srv_task.abort();
 }
+
+/// 丢弃服务端：已有会话结束、端口释放，可以马上换新 PSK 重新绑定；旧 PSK 再也握不上手。
+#[tokio::test]
+async fn test_server_drop_ends_sessions_and_frees_port() {
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let quick = |password: &str| {
+        let mut cfg = TsubasaConfig::from_password(password);
+        cfg.pq = false;
+        cfg.calibrate = false;
+        cfg
+    };
+    let old_cfg = quick("old-key");
+    let new_cfg = quick("new-key");
+
+    let server = TsubasaServer::bind(vec![addr], old_cfg.clone()).await.unwrap();
+    let client = TsubasaClient::connect(addr, old_cfg.clone()).await.unwrap();
+    let stream = timeout(Duration::from_secs(2), server.accept()).await.expect("accept timeout").unwrap();
+    client.send(b"ping").await.unwrap();
+    assert_eq!(timeout(Duration::from_secs(2), stream.recv()).await.expect("recv timeout").as_deref(), Some(&b"ping"[..]));
+
+    drop(server);
+    assert!(timeout(Duration::from_secs(2), stream.recv()).await.expect("session should end after server drop").is_none());
+    drop(stream);
+
+    // 收包和维护任务退出后端口才放开，最多等一秒
+    let mut rebound = None;
+    for _ in 0..20 {
+        match TsubasaServer::bind(vec![addr], new_cfg.clone()).await {
+            Ok(s) => {
+                rebound = Some(s);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(e) => panic!("rebind: {e}"),
+        }
+    }
+    let server = rebound.expect("port still held after server drop");
+
+    let stale = timeout(Duration::from_millis(1500), TsubasaClient::connect(addr, old_cfg)).await;
+    assert!(!matches!(stale, Ok(Ok(_))), "old PSK must not handshake with the new server");
+
+    let client = TsubasaClient::connect(addr, new_cfg).await.unwrap();
+    let stream = timeout(Duration::from_secs(2), server.accept()).await.expect("accept timeout").unwrap();
+    client.send(b"pong").await.unwrap();
+    assert_eq!(timeout(Duration::from_secs(2), stream.recv()).await.expect("recv timeout").as_deref(), Some(&b"pong"[..]));
+}
