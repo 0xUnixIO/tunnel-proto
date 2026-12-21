@@ -16,3 +16,4 @@ pub mod paths;
 pub mod reorder;
 pub mod session;
 pub mod shaping;
+pub mod stream;

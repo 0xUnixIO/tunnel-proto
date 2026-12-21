@@ -1,6 +1,6 @@
 [package]
 name = "tunnel-proto"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 publish = false
 description = "隧道协议 SDK：AnyTLS、Shadowsocks 2022、UoT，服务端与客户端共用"
@@ -29,13 +29,19 @@ required-features = ["cli"]
 argon2 = "0.5"
 aws-lc-rs = "1"
 base64 = "0.22"
+blake2 = "0.10"
 blake3 = "1.8"
+boringtun = "0.7"
 bytes = "1"
+chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"], optional = true }
+crypto_box = "0.9"
 hkdf = "0.12"
 md-5 = "0.10"
 ml-kem = { version = "0.2", features = ["deterministic"] }
 rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 shadowsocks = { version = "1.25", default-features = false, features = ["aead-cipher-2022"] }
 tokio = { version = "1", features = ["io-util", "net", "sync", "time", "macros", "rt"] }
