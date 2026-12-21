@@ -395,12 +395,7 @@ pub struct TsubasaStream {
 }
 
 impl TsubasaStream {
-    fn new(
-        stream_id: u32,
-        streams: Arc<Mutex<HashMap<u32, StreamState>>>,
-        tx_out: mpsc::Sender<Vec<u8>>,
-        rx_ch: mpsc::UnboundedReceiver<Bytes>,
-    ) -> Self {
+    fn new(stream_id: u32, streams: Arc<Mutex<HashMap<u32, StreamState>>>, tx_out: mpsc::Sender<Vec<u8>>, rx_ch: mpsc::UnboundedReceiver<Bytes>) -> Self {
         Self { stream_id, streams, tx_out, rx_ch, rx_current: Bytes::new() }
     }
 }

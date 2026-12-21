@@ -282,3 +282,55 @@ async fn test_server_drop_ends_sessions_and_frees_port() {
     client.send(b"pong").await.unwrap();
     assert_eq!(timeout(Duration::from_secs(2), stream.recv()).await.expect("recv timeout").as_deref(), Some(&b"pong"[..]));
 }
+
+#[tokio::test]
+async fn test_multi_user_o1_eih_and_fallback() {
+    use tunnel_proto::tsubasa::crypto::derive_psk;
+    let inbound_psk = derive_psk(b"inbound-shared");
+    let alice_psk = derive_psk(b"alice-secret");
+    let bob_psk = derive_psk(b"bob-secret");
+
+    let mut scfg = TsubasaConfig::from_psk(inbound_psk);
+    scfg.pq = false;
+    scfg.calibrate = false;
+    let server = TsubasaServer::bind_multi(vec![SocketAddr::from(([127, 0, 0, 1], 0))], scfg, vec![(101, alice_psk)]).await.unwrap();
+    let port = {
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        drop(probe);
+        // 用本地未占用端口重新绑定测试
+        0u16
+    };
+    let _ = port;
+    drop(server);
+
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    drop(sock);
+
+    let mut scfg = TsubasaConfig::from_psk(inbound_psk);
+    scfg.pq = false;
+    scfg.calibrate = false;
+    let server = TsubasaServer::bind_multi(vec![addr], scfg, vec![(101, alice_psk)]).await.unwrap();
+
+    // 1. Alice 走 O(1) EIH 提示握手
+    let mut alice_cfg = TsubasaConfig::from_psk(alice_psk);
+    alice_cfg.inbound_psk = Some(inbound_psk);
+    alice_cfg.pq = false;
+    alice_cfg.calibrate = false;
+    let c_alice = TsubasaClient::connect(addr, alice_cfg).await.unwrap();
+    let s_alice = timeout(Duration::from_secs(2), server.accept()).await.unwrap().unwrap();
+    assert_eq!(s_alice.user_id(), 101);
+    c_alice.send(b"alice-eih").await.unwrap();
+    assert_eq!(s_alice.recv().await.as_deref(), Some(&b"alice-eih"[..]));
+
+    // 2. 热更新增加 Bob（不断开 Alice），Bob 不带 EIH 也可直接连入
+    server.set_users(vec![(101, alice_psk), (202, bob_psk)]);
+    let mut bob_cfg = TsubasaConfig::from_psk(bob_psk);
+    bob_cfg.pq = false;
+    bob_cfg.calibrate = false;
+    let c_bob = TsubasaClient::connect(addr, bob_cfg).await.unwrap();
+    let s_bob = timeout(Duration::from_secs(2), server.accept()).await.unwrap().unwrap();
+    assert_eq!(s_bob.user_id(), 202);
+    c_bob.send(b"bob-direct").await.unwrap();
+    assert_eq!(s_bob.recv().await.as_deref(), Some(&b"bob-direct"[..]));
+}

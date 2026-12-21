@@ -17,8 +17,9 @@ use super::crypto::{CAP_PQ, CachedAeadKey, HandshakeReplayCache, PACKET_OVERHEAD
 use super::fec::{FecDecoder, FecEncoder, adaptive_repairs};
 use super::frame::{FECCFG_FLAG_HARQ, FragReassembler, Frame, KeepaliveKind};
 use super::handshake::{
-    HANDSHAKE_MAX_LEN, HANDSHAKE_MIN_LEN, KEM_CHUNK_LEN, MLKEM_CT_LEN, MLKEM_EK_LEN, SessionKeys, build_handshake_init, build_handshake_response,
-    derive_pq_keys, mlkem_decapsulate, mlkem_encapsulate, mlkem_keygen, parse_handshake_init, parse_handshake_response,
+    HANDSHAKE_MAX_LEN, HANDSHAKE_MIN_LEN, KEM_CHUNK_LEN, MLKEM_CT_LEN, MLKEM_EK_LEN, ParsedInit, SessionKeys, build_handshake_init, build_handshake_init_eih,
+    build_handshake_response, derive_pq_keys, mlkem_decapsulate, mlkem_encapsulate, mlkem_keygen, parse_handshake_init, parse_handshake_response,
+    unmask_eih_tag, user_hint_tag,
 };
 use super::obfs::{OBFS_OVERHEAD, Obfuscator, PrefixStyle};
 use super::paths::{MAX_PATHS, PathTable};
@@ -29,6 +30,7 @@ use super::shaping::{ShapeConfig, ShapingPolicy};
 #[derive(Clone, Debug)]
 pub struct TsubasaConfig {
     pub psk: [u8; 32],
+    pub inbound_psk: Option<[u8; 32]>,
     pub fec: bool,
     pub harq: bool,
     pub fec_gen: usize,
@@ -46,8 +48,13 @@ pub struct TsubasaConfig {
 
 impl TsubasaConfig {
     pub fn from_password(password: &str) -> Self {
+        Self::from_psk(derive_psk(password.as_bytes()))
+    }
+
+    pub fn from_psk(psk: [u8; 32]) -> Self {
         Self {
-            psk: derive_psk(password.as_bytes()),
+            psk,
+            inbound_psk: None,
             fec: true,
             harq: true,
             fec_gen: 16,
@@ -672,7 +679,10 @@ impl TsubasaClient {
         let mut buf = vec![0u8; 2048];
 
         for _attempt in 0..5 {
-            let (pending, init_pkt) = build_handshake_init(&cfg.psk, caps);
+            let (pending, init_pkt) = match cfg.inbound_psk {
+                Some(ipsk) => build_handshake_init_eih(&ipsk, &cfg.psk, caps),
+                None => build_handshake_init(&cfg.psk, caps),
+            };
             let wire = match &obfs {
                 Some(o) => o.wrap(&init_pkt),
                 None => init_pkt,
@@ -820,6 +830,7 @@ impl TsubasaClient {
 
 /// 服务端单客户端会话句柄。
 pub struct TsubasaServerStream {
+    user_id: u64,
     session_id: u32,
     peer_addr: SocketAddr,
     core: Arc<Mutex<SessionCore>>,
@@ -828,6 +839,10 @@ pub struct TsubasaServerStream {
 }
 
 impl TsubasaServerStream {
+    pub fn user_id(&self) -> u64 {
+        self.user_id
+    }
+
     pub fn session_id(&self) -> u32 {
         self.session_id
     }
@@ -859,6 +874,42 @@ struct ServerSessionEntry {
     tx_app: mpsc::Sender<Vec<u8>>,
 }
 
+#[derive(Clone)]
+struct UserRegistry {
+    inbound_psk: [u8; 32],
+    by_tag: HashMap<[u8; 8], (u64, [u8; 32])>,
+    users: Vec<(u64, [u8; 32])>,
+}
+
+impl UserRegistry {
+    fn new(inbound_psk: [u8; 32], entries: Vec<(u64, [u8; 32])>) -> Self {
+        let mut by_tag = HashMap::with_capacity(entries.len());
+        for &(uid, psk) in &entries {
+            by_tag.insert(user_hint_tag(&psk), (uid, psk));
+        }
+        let mut users = entries;
+        if !users.iter().any(|&(uid, _)| uid == 0) {
+            users.push((0, inbound_psk));
+        }
+        Self { inbound_psk, by_tag, users }
+    }
+
+    fn authenticate(&self, raw: &[u8], now: u64) -> Option<(u64, [u8; 32], ParsedInit)> {
+        if let Some((tag, body)) = unmask_eih_tag(&self.inbound_psk, raw)
+            && let Some(&(uid, psk)) = self.by_tag.get(&tag)
+            && let Some(init) = parse_handshake_init(&psk, body, now)
+        {
+            return Some((uid, psk, init));
+        }
+        for &(uid, psk) in &self.users {
+            if let Some(init) = parse_handshake_init(&psk, raw, now) {
+                return Some((uid, psk, init));
+            }
+        }
+        None
+    }
+}
+
 /// Tsubasa 多客户端、多端口 UDP 服务端。
 /// 丢弃时停掉收包任务和全部会话：会话流随即结束（`recv` 返回 `None`），
 /// 应用手里的 `TsubasaServerStream` 也都放掉后，监听端口随之释放，可以立刻用新配置重新绑定。
@@ -866,6 +917,7 @@ pub struct TsubasaServer {
     rx_accept: Mutex<mpsc::Receiver<TsubasaServerStream>>,
     closed: Arc<AtomicBool>,
     recv_tasks: Vec<AbortHandle>,
+    registry: Arc<std::sync::RwLock<UserRegistry>>,
 }
 
 impl Drop for TsubasaServer {
@@ -881,6 +933,11 @@ impl TsubasaServer {
     /// 绑定一个或多个 UDP 监听地址（支持端口范围如 `:15300-15307`）。
     /// 配置（PSK、混淆等）在绑定时固定；要换配置，丢弃旧服务端后重新绑定。
     pub async fn bind(listen_addrs: Vec<SocketAddr>, cfg: TsubasaConfig) -> io::Result<Self> {
+        Self::bind_multi(listen_addrs, cfg, Vec::new()).await
+    }
+
+    /// 绑定服务端并初始化多用户密钥表（支持 O(1) EIH 提示查找及独立用户密码）。
+    pub async fn bind_multi(listen_addrs: Vec<SocketAddr>, cfg: TsubasaConfig, users: Vec<(u64, [u8; 32])>) -> io::Result<Self> {
         if listen_addrs.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "at least one listen address required"));
         }
@@ -898,6 +955,7 @@ impl TsubasaServer {
         let (tx_accept, rx_accept) = mpsc::channel(128);
         let closed = Arc::new(AtomicBool::new(false));
         let mut recv_tasks = Vec::with_capacity(sockets.len());
+        let registry = Arc::new(std::sync::RwLock::new(UserRegistry::new(cfg.psk, users)));
 
         for sock_idx in 0..sockets.len() {
             let closed_c = closed.clone();
@@ -908,6 +966,7 @@ impl TsubasaServer {
             let obfs_c = obfs.clone();
             let ports_c = ports.clone();
             let tx_accept_c = tx_accept.clone();
+            let registry_c = registry.clone();
 
             let task = tokio::spawn(async move {
                 let mut rbuf = vec![0u8; 4096];
@@ -926,7 +985,11 @@ impl TsubasaServer {
                     // 1. 握手请求（前 4 字节为 0）
                     if raw.len() >= HANDSHAKE_MIN_LEN && raw[..4] == [0, 0, 0, 0] {
                         let now = unix_now_secs();
-                        let Some(init) = parse_handshake_init(&cfg_c.psk, raw, now) else {
+                        let auth = {
+                            let rg = registry_c.read().unwrap();
+                            rg.authenticate(raw, now)
+                        };
+                        let Some((user_id, matched_psk, init)) = auth else {
                             continue; // 抗探测静默丢弃
                         };
                         {
@@ -943,7 +1006,7 @@ impl TsubasaServer {
                             s
                         };
                         let server_caps = if cfg_c.pq { CAP_PQ } else { 0 };
-                        match build_handshake_response(&cfg_c.psk, &init, server_caps, sid) {
+                        match build_handshake_response(&matched_psk, &init, server_caps, sid) {
                             Ok((keys, resp_pkt)) => {
                                 let wire = match &obfs_c {
                                     Some(o) => o.wrap(&resp_pkt),
@@ -1001,6 +1064,7 @@ impl TsubasaServer {
                                 });
 
                                 let stream = TsubasaServerStream {
+                                    user_id,
                                     session_id: sid,
                                     peer_addr: from,
                                     core: core_arc,
@@ -1055,7 +1119,13 @@ impl TsubasaServer {
             recv_tasks.push(task.abort_handle());
         }
 
-        Ok(Self { rx_accept: Mutex::new(rx_accept), closed, recv_tasks })
+        Ok(Self { rx_accept: Mutex::new(rx_accept), closed, recv_tasks, registry })
+    }
+
+    /// 热更新多用户密钥列表，不断开现有会话。
+    pub fn set_users(&self, users: Vec<(u64, [u8; 32])>) {
+        let mut guard = self.registry.write().unwrap();
+        *guard = UserRegistry::new(guard.inbound_psk, users);
     }
 
     /// 等待并接受下一个通过认证的客户端会话。

@@ -91,6 +91,53 @@ pub fn build_handshake_init(psk: &[u8; 32], capabilities: u64) -> (PendingHandsh
     (pending, pkt)
 }
 
+/// 计算用户 PSK 的 8 字节匿名提示标签（仅与 `eph_c_pk || nonce` 混掩后才可出现在线）。
+pub fn user_hint_tag(user_psk: &[u8; 32]) -> [u8; 8] {
+    let mut buf = [0u8; 15 + 32];
+    buf[..15].copy_from_slice(b"tsubasa-uid-v1|");
+    buf[15..].copy_from_slice(user_psk);
+    let digest = sha256(&buf);
+    let mut tag = [0u8; 8];
+    tag.copy_from_slice(&digest[..8]);
+    tag
+}
+
+/// 构造带 O(1) 匿名 EIH 提示的 Handshake-init（当客户端同时持有入站密钥与用户密钥时使用）。
+pub fn build_handshake_init_eih(inbound_psk: &[u8; 32], user_psk: &[u8; 32], capabilities: u64) -> (PendingHandshake, Vec<u8>) {
+    let (pending, mut pkt) = build_handshake_init(user_psk, capabilities);
+    let mut info = [0u8; 16 + 32 + 12];
+    info[..16].copy_from_slice(b"tsubasa-eih-v1||");
+    info[16..48].copy_from_slice(&pkt[4..36]);
+    info[48..60].copy_from_slice(&pkt[36..48]);
+    let mask = hkdf_expand_32(inbound_psk, &info);
+    let tag = user_hint_tag(user_psk);
+    let mut masked = [0u8; 8];
+    for i in 0..8 {
+        masked[i] = tag[i] ^ mask[i];
+    }
+    pkt.extend_from_slice(&masked);
+    (pending, pkt)
+}
+
+/// 从带 EIH 提示的握手包中还原 8 字节 `user_hint_tag` 与剥除提示后的握手包切片。
+pub fn unmask_eih_tag<'a>(inbound_psk: &[u8; 32], pkt: &'a [u8]) -> Option<([u8; 8], &'a [u8])> {
+    if pkt.len() < HANDSHAKE_MIN_LEN + 8 || pkt[..4] != [0, 0, 0, 0] {
+        return None;
+    }
+    let body = &pkt[..pkt.len() - 8];
+    let eih = &pkt[pkt.len() - 8..];
+    let mut info = [0u8; 16 + 32 + 12];
+    info[..16].copy_from_slice(b"tsubasa-eih-v1||");
+    info[16..48].copy_from_slice(&pkt[4..36]);
+    info[48..60].copy_from_slice(&pkt[36..48]);
+    let mask = hkdf_expand_32(inbound_psk, &info);
+    let mut tag = [0u8; 8];
+    for i in 0..8 {
+        tag[i] = eih[i] ^ mask[i];
+    }
+    Some((tag, body))
+}
+
 /// 服务端解析并认证 Handshake-init。
 pub fn parse_handshake_init(psk: &[u8; 32], pkt: &[u8], now_secs: u64) -> Option<ParsedInit> {
     if pkt.len() < HANDSHAKE_MIN_LEN || pkt[..4] != [0, 0, 0, 0] {
