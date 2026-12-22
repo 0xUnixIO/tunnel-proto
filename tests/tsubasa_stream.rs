@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, sleep_until, timeout};
 use tunnel_proto::addr::Target;
 use tunnel_proto::tsubasa::session::{TsubasaClient, TsubasaConfig, TsubasaServer};
-use tunnel_proto::tsubasa::stream::{TsubasaMux, TsubasaStream};
+use tunnel_proto::tsubasa::stream::{TsubasaMux, TsubasaStream, TsubasaUdp};
 
 const T: Duration = Duration::from_secs(40);
 
@@ -268,4 +268,141 @@ async fn read_to_end_waits_for_the_rest() {
     let mut got = Vec::new();
     timeout(T, async { tokio::join!(send_all(&mut c, 1 << 20), s.read_to_end(&mut got)).1.unwrap() }).await.unwrap();
     assert_eq!(got.len(), 1 << 20);
+}
+
+async fn open_udp(p: &Pair, to: &Target) -> (TsubasaUdp, TsubasaUdp) {
+    let c = p.client.open_udp(to).await.unwrap();
+    let (got, s) = timeout(T, p.server.accept_udp()).await.expect("等 UDP 流超时").unwrap();
+    assert_eq!(&got, to);
+    (c, s)
+}
+
+#[tokio::test]
+async fn udp_streams_carry_datagrams() {
+    let p = pair(FAST).await;
+    let v6 = Target::from("[2001:db8::1]:53".parse::<SocketAddr>().unwrap());
+    let (a, sa) = open_udp(&p, &Target::domain("example.com", 443).unwrap()).await;
+    let (b, sb) = open_udp(&p, &v6).await;
+    // 含空包、超过一个外层包的大包
+    for (i, len) in [0usize, 1, 1200, 1400, 4000, 60000].into_iter().enumerate() {
+        a.send(&vec![i as u8; len]).unwrap();
+        assert_eq!(timeout(T, sa.recv()).await.unwrap().unwrap(), vec![i as u8; len]);
+    }
+    assert!(a.send(&vec![0; 65001]).is_err());
+    b.send(b"other").unwrap();
+    assert_eq!(&timeout(T, sb.recv()).await.unwrap().unwrap()[..], b"other");
+    sb.send(b"reply").unwrap();
+    assert_eq!(&timeout(T, b.recv()).await.unwrap().unwrap()[..], b"reply");
+
+    // 任何一头放掉，另一头随即知道；两头都放掉后不留状态
+    drop(a);
+    assert!(timeout(T, sa.recv()).await.unwrap().is_none());
+    drop((sa, sb));
+    assert!(timeout(T, b.recv()).await.unwrap().is_none());
+    drop(b);
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!((p.client.stats().streams, p.server.stats().streams), (0, 0));
+}
+
+/// DNS 查询就是这样：刚打开就发，只发一个。
+#[tokio::test]
+async fn datagram_sent_right_after_open_arrives() {
+    let p = pair(FAST).await;
+    for i in 0..50u8 {
+        let c = p.client.open_udp(&Target::domain("dns.example", 53).unwrap()).await.unwrap();
+        c.send(&[i]).unwrap();
+        let (_, s) = timeout(T, p.server.accept_udp()).await.unwrap().unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), s.recv()).await.expect("第一个包丢了").unwrap()[..], [i]);
+    }
+}
+
+/// 不处理 UDP 的服务端（老版本也一样）把 `udp:` 流关掉，客户端要立刻知道，而不是一直没有回音。
+#[tokio::test]
+async fn refused_udp_stream_ends_at_once() {
+    let p = pair(FAST).await;
+    let (c, s) = open_udp(&p, &Target::domain("example.com", 53).unwrap()).await;
+    c.send(b"query").unwrap();
+    drop(s);
+    assert!(timeout(Duration::from_secs(2), c.recv()).await.expect("应当立刻结束").is_none());
+}
+
+/// 只有 UDP 时，发送量也要跟得上线路、又不把它塞满。
+#[tokio::test]
+async fn udp_alone_fills_the_line() {
+    // 20 Mbps、60 ms 往返；应用以约 16 Mbps 发
+    let p = pair(Line { delay: Duration::from_millis(30), loss: 0.01, rate: 2.5e6 }).await;
+    let (c, s) = open_udp(&p, &Target::domain("example.com", 443).unwrap()).await;
+    let send = async {
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        for _ in 0..1000 {
+            tick.tick().await;
+            for _ in 0..8 {
+                s.send(&[7; 1250]).unwrap();
+            }
+        }
+        sleep(Duration::from_millis(300)).await;
+    };
+    let mut got = 0;
+    let recv = async {
+        while c.recv().await.is_some() {
+            got += 1;
+        }
+    };
+    tokio::select! { _ = send => {}, _ = recv => {} }
+    println!("16 Mbps 的 UDP 送达 {:.1}%，{:?}", got as f64 / 80.0, p.server.stats());
+    assert!(got > 7200, "只送达 {got}/8000");
+}
+
+#[tokio::test]
+async fn udp_is_not_held_up_by_loss_or_by_a_busy_stream() {
+    // 单向 30 ms、3% 丢包；同一会话里有一条流在全速下载
+    let mut p = pair(Line { delay: Duration::from_millis(30), loss: 0.03, rate: 2.5e6 }).await;
+    let (mut c, mut s) = p.open().await;
+    let bulk = tokio::spawn(async move {
+        let b = vec![0; 64 << 10];
+        while s.write_all(&b).await.is_ok() {}
+    });
+    let sink = tokio::spawn(async move {
+        let mut b = vec![0; 64 << 10];
+        let mut n = 0u64;
+        let end = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(Ok(k)) = tokio::time::timeout_at(end, c.read(&mut b)).await {
+            n += k as u64;
+        }
+        n
+    });
+    let (u, su) = open_udp(&p, &Target::domain("example.com", 443).unwrap()).await;
+    let start = Instant::now();
+    let echo = async {
+        while let Some(d) = su.recv().await {
+            su.send(&d).unwrap();
+        }
+    };
+    let ping = async {
+        // 像语音通话那样每 20 ms 一个包
+        for i in 0..200u32 {
+            let mut d = vec![0; 160];
+            d[..4].copy_from_slice(&i.to_be_bytes());
+            d[4..12].copy_from_slice(&(start.elapsed().as_micros() as u64).to_be_bytes());
+            u.send(&d).unwrap();
+            sleep(Duration::from_millis(20)).await;
+        }
+        sleep(Duration::from_millis(500)).await;
+    };
+    let mut rtts = Vec::new();
+    let collect = async {
+        while let Some(d) = u.recv().await {
+            let at = u64::from_be_bytes(d[4..12].try_into().unwrap());
+            rtts.push(start.elapsed().as_micros() as u64 - at);
+        }
+    };
+    tokio::select! { _ = ping => {}, _ = echo => {}, _ = collect => {} }
+    rtts.sort_unstable();
+    let (n, p50, p95) = (rtts.len(), rtts[rtts.len() / 2] / 1000, rtts[rtts.len() * 95 / 100] / 1000);
+    let mbps = sink.await.unwrap() as f64 * 8e-6 / 5.0;
+    bulk.abort();
+    println!("UDP 收到 {n}/200，往返中位 {p50} ms、95% {p95} ms；同时下载 {mbps:.1} Mbps");
+    assert!(n >= 170, "只收到 {n}/200");
+    assert!(p95 < 300, "95% 往返 {p95} ms");
+    assert!(mbps > 3.0, "下载只有 {mbps:.1} Mbps");
 }

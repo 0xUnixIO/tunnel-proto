@@ -543,6 +543,9 @@ impl SessionCore {
             return Vec::new();
         }
         if !pq.is_client && (kind == 1 || kind == 2) {
+            if pq.ct_bytes.is_some() {
+                return Vec::new();
+            }
             // 服务端接收 ek 分片
             if kind == 1 {
                 pq.rx_fec.insert_source(1, index as u16, data);
@@ -689,6 +692,7 @@ impl SessionCore {
 
 /// Tsubasa 客户端会话。
 pub struct TsubasaClient {
+    _tasks: tokio::task::JoinSet<()>,
     core: Arc<Mutex<SessionCore>>,
     sockets: Arc<Vec<UdpSocket>>,
     rx_app: Mutex<mpsc::Receiver<Vec<u8>>>,
@@ -706,6 +710,16 @@ impl TsubasaClient {
             sockets.push(s);
         }
 
+        Self::connect_with_sockets(server_addr, cfg, sockets).await
+    }
+
+    /// 用调用方准备好的套接字建连（比如已绑到指定网卡），数量要等于 `cfg.paths`。
+    pub async fn connect_with_sockets(server_addr: SocketAddr, cfg: TsubasaConfig, sockets: Vec<UdpSocket>) -> io::Result<Self> {
+        let num_paths = cfg.paths.clamp(1, MAX_PATHS);
+        if sockets.len() != num_paths {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "wrong socket count"));
+        }
+        let mut tasks = tokio::task::JoinSet::new();
         let obfs = cfg.obfs.then(|| Obfuscator::new(&cfg.psk, cfg.prefix_style));
         let caps = if cfg.pq { CAP_PQ } else { 0 };
 
@@ -784,7 +798,7 @@ impl TsubasaClient {
             let sockets_c = sockets.clone();
             let tx_c = tx_app.clone();
             let obfs_c = obfs.clone();
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let mut rbuf = vec![0u8; 4096];
                 loop {
                     let res = tokio::select! {
@@ -826,7 +840,7 @@ impl TsubasaClient {
             let core_c = core.clone();
             let sockets_c = sockets.clone();
             let tx_c = tx_app;
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(10));
                 loop {
                     interval.tick().await;
@@ -850,7 +864,35 @@ impl TsubasaClient {
             });
         }
 
-        Ok(Self { core, sockets, rx_app: Mutex::new(rx_app) })
+        // 后量子密钥交换完成前不能发业务数据，等它完成再返回
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !core.lock().await.is_pq_ready() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Tsubasa PQ handshake timed out"))?;
+        Ok(Self { _tasks: tasks, core, sockets, rx_app: Mutex::new(rx_app) })
+    }
+
+    /// 闲置时发一个保活包，对端会应答；太久没有任何回音则返回 `TimedOut`。每隔几秒调用一次。
+    pub(super) async fn check_liveness(&self) -> io::Result<()> {
+        let (idx, peer, wire) = {
+            let mut core = self.core.lock().await;
+            let idle = core.last_rx.elapsed();
+            if idle >= Duration::from_secs(40) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "Tsubasa peer stopped responding"));
+            }
+            // NAT 的 UDP 映射常见 30 秒过期
+            if idle < Duration::from_secs(20) {
+                return Ok(());
+            }
+            core.seal_frame(0, &Frame::Keepalive(KeepaliveKind::Empty))
+        };
+        if let Some(addr) = peer {
+            self.sockets[idx % self.sockets.len()].send_to(&wire, addr).await?;
+        }
+        Ok(())
     }
 
     /// 发送一个应用层 UDP 数据报。

@@ -1,5 +1,19 @@
 # 更新记录
 
+## 0.3.0
+
+新增：
+
+- Tsubasa 会话可以承载 UDP：`TsubasaMux::open_udp`、`accept_udp`，类型 `tsubasa::stream::TsubasaUdp`。数据报随流发送（做法同 RFC 9221）：受同一份速率控制，不重传、不排序。服务端需要 0.3.0 以上，更老的会很快把流关掉。
+- `TsubasaClient::connect_with_sockets`：用调用方准备好的套接字建连。
+- `TsubasaMux::idle`；有流开着时客户端自动保活，40 秒没有回音判定断开。
+- 每个协议一个 cargo 功能（`anytls`、`nyx`、`ss`、`tailscale`、`tsubasa`），默认全开。
+
+改动：
+
+- `TsubasaClient::connect` 等后量子密钥交换完成再返回，之前马上发的数据会丢。
+- iOS 上流的收发缓冲收小，网络扩展只有 50 MB 内存。
+
 ## 0.2.4
 
 重写 `tsubasa::stream` 的可靠流层。接口和帧格式不变，能与老版本混用；老版本作发送方时，下面的卡死和数据错乱仍在，两端都要升级。

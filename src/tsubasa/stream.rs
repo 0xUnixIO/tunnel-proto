@@ -4,11 +4,16 @@
 //! 一个会话的所有流共用一个发送任务和一份速率控制（[`super::rate`]）：确认、重传、新数据按这个顺序出队，
 //! 在途量不超过发送窗口。对端读得慢时按它通告的接收窗口停下，写入方随之等待。
 //!
+//! UDP 也走流：目标主机名写成 `udp:<主机>` 的流是一条 UDP 流，开和关与普通流一样，数据报则像 QUIC 的
+//! DATAGRAM（RFC 9221）那样随流发送：要确认、受同一份速率控制，但丢了不重传、不排序，所以不会让后面的包等它。
+//! 不认识 `udp:` 的老服务端会解析失败、关掉流，客户端随即知道对方不支持。
+//!
 //! 帧：`kind u8 | stream_id u32 | seq u32 | payload`。确认帧的 `seq` 是累计确认（下一个期望的序号），
 //! `payload` 是选择确认和接收窗口（见 [`AckInfo`]）；老版本发来的确认没有 `payload`，收到时也会忽略它，两边可以混用。
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 
 use super::rate::{RateControl, SendMark};
-use crate::addr::{self, Target};
+use crate::addr::{self, Host, Target};
 use crate::tsubasa::session::{TsubasaClient, TsubasaServerStream};
 
 const KIND_OPEN: u8 = 0x01;
@@ -28,17 +33,24 @@ const KIND_DATA: u8 = 0x02;
 const KIND_ACK: u8 = 0x03;
 const KIND_FIN: u8 = 0x04;
 const KIND_RST: u8 = 0x05;
+/// 一个数据报。`seq` 是整个会话统一的数据报编号；确认用 `stream_id` 为 [`DATAGRAMS`] 的确认帧，只看其中的各段。
+const KIND_DATAGRAM: u8 = 0x06;
+/// 流的编号从 1 开始，0 用来指代所有数据报。
+const DATAGRAMS: u32 = 0;
+const UDP_PREFIX: &str = "udp:";
 
 const HEADER: usize = 9;
 const MAX_CHUNK: usize = 1100;
+/// iOS 的网络扩展只有 50 MB 内存，缓冲要收小。
+const SMALL: bool = cfg!(target_os = "ios");
 /// 每条流已写入、还没被对端确认的数据上限；到了就让写入方等。
-const STREAM_SEND_BUF: usize = 4 << 20;
+const STREAM_SEND_BUF: usize = if SMALL { 1 << 20 } else { 4 << 20 };
 /// 整个会话的发送缓冲上限；到了以后每条流只保留 [`STREAM_SEND_MIN`]。
-const SESSION_SEND_BUF: usize = 16 << 20;
+const SESSION_SEND_BUF: usize = if SMALL { 4 << 20 } else { 16 << 20 };
 const STREAM_SEND_MIN: usize = 64 << 10;
 /// 每条流、每个会话替应用存着的接收数据上限，单位是块。
-const STREAM_RECV_CHUNKS: usize = 4096;
-const SESSION_RECV_CHUNKS: usize = 16384;
+const STREAM_RECV_CHUNKS: usize = if SMALL { 2048 } else { 4096 };
+const SESSION_RECV_CHUNKS: usize = if SMALL { 4096 } else { 16384 };
 /// 攒够这么多块，或等了这么久，就发一次确认。
 const ACK_EVERY: u32 = 8;
 const ACK_DELAY: Duration = Duration::from_millis(5);
@@ -53,6 +65,12 @@ const PERSIST: Duration = Duration::from_millis(500);
 /// 记住最近关掉的流，迟到的重传据此应答，不会被当成新流。
 const CLOSED_KEPT: usize = 8192;
 const MAX_STREAMS: usize = 4096;
+/// 数据报的上限。UDP 本身最多 65507 字节，再除去隧道自己的头。
+const MAX_DATAGRAM: usize = 65000;
+/// 数据报等着发超过这么久就丢：迟到的语音、游戏包已经没用，留着只会拖慢后面的。
+const DATAGRAM_MAX_AGE: Duration = Duration::from_millis(100);
+/// 整个会话等着发的、每条流等应用收的数据报各最多这么多个，超出丢最早的。
+const DATAGRAM_QUEUE: usize = 1024;
 
 fn encode(kind: u8, stream_id: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + payload.len());
@@ -143,6 +161,48 @@ struct Sent {
     fresh: bool,
 }
 
+/// 把 `seq` 并进连续的各段 start -> end。
+fn add_range(ranges: &mut BTreeMap<u32, u32>, seq: u32) {
+    let mut start = seq;
+    let mut end = seq + 1;
+    if let Some((&s, &e)) = ranges.range(..=seq).next_back()
+        && e >= seq
+    {
+        if e > seq {
+            return;
+        }
+        start = s;
+    }
+    if let Some(e) = ranges.remove(&end) {
+        end = e;
+    }
+    ranges.insert(start, end);
+}
+
+/// 一次确认里新送达的包：总字节数，和其中最晚发出的那个。
+#[derive(Default)]
+struct Acked {
+    size: usize,
+    newest: Option<(u64, SendMark, bool)>,
+}
+
+impl Acked {
+    fn take(&mut self, pn: u64, outstanding: &mut BTreeMap<u64, Sent>) {
+        let Some(p) = outstanding.remove(&pn) else { return };
+        self.size += p.size;
+        if self.newest.is_none_or(|n| n.0 < pn) {
+            self.newest = Some((pn, p.mark, p.fresh));
+        }
+    }
+
+    fn chunk(&mut self, c: &mut Chunk, outstanding: &mut BTreeMap<u64, Sent>) {
+        if let ChunkState::Flight(pn) = c.state {
+            self.take(pn, outstanding);
+        }
+        c.state = ChunkState::Acked;
+    }
+}
+
 struct StreamState {
     // 发送：chunks[0] 的序号是 base；前 sent 块至少发过一次
     base: u32,
@@ -163,6 +223,8 @@ struct StreamState {
     ranges: BTreeMap<u32, u32>,
     ready: VecDeque<Bytes>,
     fin_seq: Option<u32>,
+    /// UDP 流收到、等应用取走的数据报。
+    datagrams: VecDeque<Bytes>,
     read_waker: Option<Waker>,
     ack_count: u32,
     /// 上次通告的接收上限（不含）。
@@ -190,6 +252,7 @@ impl StreamState {
             ranges: BTreeMap::new(),
             ready: VecDeque::new(),
             fin_seq: None,
+            datagrams: VecDeque::new(),
             read_waker: None,
             ack_count: 0,
             told: 1 + STREAM_RECV_CHUNKS as u32,
@@ -225,20 +288,6 @@ impl StreamState {
         self.chunks.push_back(Chunk { kind, data, state: ChunkState::Waiting, tries: 0 });
     }
 
-    fn add_range(&mut self, seq: u32) {
-        let mut start = seq;
-        let mut end = seq + 1;
-        if let Some((&s, &e)) = self.ranges.range(..=seq).next_back()
-            && e == seq
-        {
-            start = s;
-        }
-        if let Some(e) = self.ranges.remove(&end) {
-            end = e;
-        }
-        self.ranges.insert(start, end);
-    }
-
     fn wake_all(&mut self) {
         for w in [self.read_waker.take(), self.write_waker.take()].into_iter().flatten() {
             w.wake();
@@ -260,7 +309,23 @@ pub struct MuxStats {
     pub retransmitted: u64,
 }
 
+/// 数据报的收发状态，整个会话一份。
+#[derive(Default)]
+struct Datagrams {
+    /// 等着发：入队时刻、流、内容。
+    queue: VecDeque<(Instant, u32, Bytes)>,
+    next_seq: u32,
+    /// 在途的数据报：编号 -> 发送编号。
+    flight: BTreeMap<u32, u64>,
+    /// 最近收到的各段编号，还没确认的个数。
+    seen: BTreeMap<u32, u32>,
+    ack_count: u32,
+    /// 上一个发的是数据报；流也有数据时轮流发。
+    last: bool,
+}
+
 struct State {
+    datagrams: Datagrams,
     streams: HashMap<u32, StreamState>,
     closed: HashMap<u32, (u32, bool)>,
     closed_order: VecDeque<u32>,
@@ -308,6 +373,7 @@ impl Shared {
         let now = Instant::now();
         Arc::new(Self {
             st: Mutex::new(State {
+                datagrams: Datagrams::default(),
                 streams: HashMap::new(),
                 closed: HashMap::new(),
                 closed_order: VecDeque::new(),
@@ -389,6 +455,57 @@ impl State {
             let due = if s.ack_count >= ACK_EVERY { now } else { now + ACK_DELAY };
             self.ack_due = Some(self.ack_due.map_or(due, |d| d.min(due)));
         }
+    }
+
+    fn on_datagram(&mut self, id: u32, seq: u32, payload: Bytes) {
+        let d = &mut self.datagrams;
+        add_range(&mut d.seen, seq);
+        // 丢掉的编号永远补不上，只留最近的各段
+        while d.seen.len() > MAX_SACKS {
+            d.seen.pop_first();
+        }
+        d.ack_count += 1;
+        let now = Instant::now();
+        let due = if d.ack_count >= ACK_EVERY { now } else { now + ACK_DELAY };
+        self.ack_due = Some(self.ack_due.map_or(due, |x| x.min(due)));
+        // 流还没开（OPEN 丢了）或已经关了，丢掉
+        let Some(s) = self.streams.get_mut(&id) else { return };
+        if s.dropped.is_some() || s.failed.is_some() {
+            return;
+        }
+        if s.datagrams.len() >= DATAGRAM_QUEUE {
+            s.datagrams.pop_front();
+        }
+        s.datagrams.push_back(payload);
+        if let Some(w) = s.read_waker.take() {
+            w.wake();
+        }
+    }
+
+    fn on_datagram_ack(&mut self, info: Option<AckInfo>, now: Instant) {
+        let Some(info) = info else { return };
+        let mut acked = Acked::default();
+        for (a, b) in info.ranges.into_iter().filter(|(a, b)| a < b) {
+            let hit: Vec<(u32, u64)> = self.datagrams.flight.range(a..b).map(|(&seq, &pn)| (seq, pn)).collect();
+            for (seq, pn) in hit {
+                self.datagrams.flight.remove(&seq);
+                acked.take(pn, &mut self.outstanding);
+            }
+        }
+        self.on_acked(acked, now);
+    }
+
+    /// 这次确认里送达的各包：更新在途量和速率，再看有没有因此判定为丢失的。
+    fn on_acked(&mut self, acked: Acked, now: Instant) {
+        self.inflight -= acked.size;
+        if let Some((pn, mark, fresh)) = acked.newest {
+            // 靠冗余迟到补回来的包不能用来量时延，只看最晚发出的那个
+            let latest = self.largest_acked.is_none_or(|l| pn > l);
+            self.largest_acked = Some(self.largest_acked.map_or(pn, |l| l.max(pn)));
+            self.rate.on_ack(acked.size, mark, fresh && latest, self.inflight, now);
+            self.pto_count = 0;
+        }
+        self.detect_losses(now);
     }
 
     fn control(&mut self, pkt: Vec<u8>) {
@@ -502,7 +619,7 @@ impl State {
             }
         } else {
             s.ahead.insert(seq, payload);
-            s.add_range(seq);
+            add_range(&mut s.ranges, seq);
             self.held += 1;
             now = true;
         }
@@ -522,37 +639,25 @@ impl State {
         let Some(s) = self.streams.get_mut(&id) else { return };
         let end = s.base + s.sent as u32;
         let cum = cum.min(end);
-        let mut acked = 0;
-        let mut newest: Option<(u64, SendMark, bool)> = None;
-        let mut take = |c: &mut Chunk, outstanding: &mut BTreeMap<u64, Sent>, inflight: &mut usize| {
-            if let ChunkState::Flight(pn) = c.state
-                && let Some(p) = outstanding.remove(&pn)
-            {
-                *inflight -= p.size;
-                acked += p.size;
-                if newest.is_none_or(|n| n.0 < pn) {
-                    newest = Some((pn, p.mark, p.fresh));
-                }
-            }
-            c.state = ChunkState::Acked;
-        };
+        let mut acked = Acked::default();
         let advanced = cum > s.base;
         while s.base < cum {
             let mut c = s.chunks.pop_front().expect("chunk");
-            take(&mut c, &mut self.outstanding, &mut self.inflight);
+            acked.chunk(&mut c, &mut self.outstanding);
             s.base += 1;
             s.sent -= 1;
             s.buffered -= c.data.len();
             self.buffered -= c.data.len();
         }
         let legacy = info.is_none();
+        let mut dup_lost = None;
         match &info {
             Some(i) => {
                 for &(a, b) in &i.ranges {
                     for seq in a.max(s.base)..b.min(end) {
                         let c = &mut s.chunks[(seq - s.base) as usize];
                         if c.state != ChunkState::Acked {
-                            take(c, &mut self.outstanding, &mut self.inflight);
+                            acked.chunk(c, &mut self.outstanding);
                         }
                     }
                 }
@@ -566,7 +671,7 @@ impl State {
             if c.kind == KIND_FIN && c.tries >= 2 {
                 // 老版本收齐后仍确认到 FIN 自己的序号，不会再往前：重发过还是这样，就当它收到了
                 let mut c = s.chunks.pop_front().expect("chunk");
-                take(&mut c, &mut self.outstanding, &mut self.inflight);
+                acked.chunk(&mut c, &mut self.outstanding);
                 s.base += 1;
                 s.sent -= 1;
             } else if s.dup_acks >= 3
@@ -575,15 +680,11 @@ impl State {
             {
                 // 老版本没有选择确认，靠重复确认看出队首丢了
                 s.dup_acks = 0;
-                self.mark_lost(pn);
+                dup_lost = Some(pn);
             }
         }
-        if let Some((pn, mark, fresh)) = newest {
-            // 靠冗余迟到补回来的包不能用来量时延，只看最晚发出的那个
-            let latest = self.largest_acked.is_none_or(|l| pn > l);
-            self.largest_acked = Some(self.largest_acked.map_or(pn, |l| l.max(pn)));
-            self.rate.on_ack(acked, mark, fresh && latest, self.inflight, now);
-            self.pto_count = 0;
+        if let Some(pn) = dup_lost {
+            self.mark_lost(pn);
         }
         if advanced {
             let s = self.streams.get_mut(&id).expect("stream");
@@ -591,7 +692,7 @@ impl State {
                 w.wake();
             }
         }
-        self.detect_losses(now);
+        self.on_acked(acked, now);
         self.activate(id);
         self.reap(id);
     }
@@ -599,6 +700,11 @@ impl State {
     fn mark_lost(&mut self, pn: u64) {
         let Some(p) = self.outstanding.remove(&pn) else { return };
         self.inflight -= p.size;
+        if p.stream == DATAGRAMS {
+            // 数据报不重传
+            self.datagrams.flight.remove(&p.seq);
+            return;
+        }
         if let Some(s) = self.streams.get_mut(&p.stream)
             && p.seq >= s.base
             && let Some(c) = s.chunks.get_mut((p.seq - s.base) as usize)
@@ -639,31 +745,51 @@ impl State {
             return None;
         }
         let pkt = encode(c.kind, id, seq, &c.data);
-        let size = pkt.len();
-        let pn = self.next_pn;
-        self.next_pn += 1;
-        c.state = ChunkState::Flight(pn);
+        c.state = ChunkState::Flight(self.next_pn);
         c.tries += 1;
         let fresh = c.tries == 1;
         if at == s.sent {
             s.sent += 1;
         }
+        self.on_sent(id, seq, pkt.len(), fresh, now);
+        Some(pkt)
+    }
+
+    fn transmit_datagram(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let d = &mut self.datagrams;
+        let (_, id, data) = d.queue.pop_front()?;
+        let seq = d.next_seq;
+        d.next_seq = d.next_seq.wrapping_add(1);
+        d.flight.insert(seq, self.next_pn);
+        let pkt = encode(KIND_DATAGRAM, id, seq, &data);
+        self.on_sent(DATAGRAMS, seq, pkt.len(), true, now);
+        Some(pkt)
+    }
+
+    /// 记下刚发出的包，编号是 `next_pn`。
+    fn on_sent(&mut self, stream: u32, seq: u32, size: usize, fresh: bool, now: Instant) {
+        let pn = self.next_pn;
+        self.next_pn += 1;
         if self.outstanding.is_empty() {
             // 断线判断从有东西在途时算起
             self.heard = now;
         }
         let mark = self.rate.on_send(size, self.inflight, now);
         self.inflight += size;
-        self.outstanding.insert(pn, Sent { stream: id, seq, size, mark, fresh });
+        self.outstanding.insert(pn, Sent { stream, seq, size, mark, fresh });
         self.last_send = now;
         self.sent += 1;
         self.retransmitted += !fresh as u64;
-        Some(pkt)
     }
 
     fn take_ack(&mut self, now: Instant) -> Option<Vec<u8>> {
         if self.ack_due.is_none_or(|d| d > now) {
             return None;
+        }
+        if self.datagrams.ack_count > 0 {
+            self.datagrams.ack_count = 0;
+            let info = AckInfo { window: 0, ranges: self.datagrams.seen.iter().map(|(&a, &b)| (a, b)).collect() };
+            return Some(encode(KIND_ACK, DATAGRAMS, 0, &info.encode()));
         }
         while let Some(id) = self.acks.pop_front() {
             let Some(s) = self.streams.get(&id) else { continue };
@@ -680,7 +806,25 @@ impl State {
         None
     }
 
+    /// 下一个要发的包。数据报和流都有时轮流发，谁也饿不着谁。
     fn next_data(&mut self, now: Instant) -> Option<Vec<u8>> {
+        while self.datagrams.queue.front().is_some_and(|(at, ..)| now.saturating_duration_since(*at) > DATAGRAM_MAX_AGE) {
+            self.datagrams.queue.pop_front();
+        }
+        // 流的 OPEN 还没发出去时先等它，否则对端不认识这条流，会把数据报丢掉
+        let unopened = self.datagrams.queue.front().is_some_and(|(_, id, _)| self.streams.get(id).is_some_and(|s| s.base == 0 && s.sent == 0));
+        if unopened {
+            return self.next_chunk(now);
+        }
+        self.datagrams.last = !self.datagrams.last;
+        if self.datagrams.last {
+            self.transmit_datagram(now).or_else(|| self.next_chunk(now))
+        } else {
+            self.next_chunk(now).or_else(|| self.transmit_datagram(now))
+        }
+    }
+
+    fn next_chunk(&mut self, now: Instant) -> Option<Vec<u8>> {
         while let Some((id, seq)) = self.lost.pop_front() {
             if let Some(pkt) = self.transmit(id, seq, now) {
                 return Some(pkt);
@@ -771,7 +915,7 @@ impl State {
             self.probes = 0;
         }
         if self.inflight + HEADER + MAX_CHUNK <= self.rate.window() {
-            if self.lost.is_empty() && self.active.is_empty() {
+            if self.lost.is_empty() && self.active.is_empty() && self.datagrams.queue.is_empty() {
                 self.rate.on_app_limited(self.inflight);
             } else {
                 match self.rate.pace(now) {
@@ -821,7 +965,31 @@ where
     shared.close();
 }
 
-type Accept = mpsc::Sender<(Target, TsubasaStream)>;
+/// 服务端交出新流的两个队列。
+struct Accept {
+    tcp: mpsc::Sender<(Target, TsubasaStream)>,
+    udp: mpsc::Sender<(Target, TsubasaUdp)>,
+}
+
+impl Accept {
+    /// 队列满了（或应用不收这种流）返回 `false`。
+    fn offer(&self, target: Target, open: impl FnOnce() -> TsubasaStream) -> bool {
+        match udp_target(&target) {
+            Some(target) => self.udp.try_reserve().map(|slot| slot.send((target, TsubasaUdp(open())))).is_ok(),
+            None => self.tcp.try_reserve().map(|slot| slot.send((target, open()))).is_ok(),
+        }
+    }
+}
+
+/// `udp:<主机>` 去掉前缀；不是 UDP 流的目标返回 `None`。
+fn udp_target(t: &Target) -> Option<Target> {
+    let Host::Domain(d) = &t.host else { return None };
+    let host = d.as_str().strip_prefix(UDP_PREFIX)?;
+    match host.parse::<IpAddr>() {
+        Ok(ip) => Some(Target::from(SocketAddr::new(ip, t.port))),
+        Err(_) => Target::domain(host, t.port).ok(),
+    }
+}
 
 fn handle_incoming(shared: &Arc<Shared>, frame: MuxFrame, accept: Option<&Accept>) {
     let now = Instant::now();
@@ -837,21 +1005,20 @@ fn handle_incoming(shared: &Arc<Shared>, frame: MuxFrame, accept: Option<&Accept
                 let pkt = if reset { encode(KIND_RST, id, 0, &[]) } else { encode(KIND_ACK, id, cum, &[]) };
                 st.control(pkt);
             } else if let Ok(target) = parse_socks_target(&mut &frame.payload[..]) {
-                match accept.try_reserve() {
-                    Ok(slot) if st.streams.len() < MAX_STREAMS => {
-                        st.streams.insert(id, StreamState::new());
-                        st.ack_now(id);
-                        slot.send((target, TsubasaStream { id, shared: shared.clone() }));
-                    }
-                    _ => {
-                        st.remember_closed(id, 1, true);
-                        st.control(encode(KIND_RST, id, 0, &[]));
-                    }
+                let room = st.streams.len() < MAX_STREAMS;
+                if room && accept.offer(target, || TsubasaStream { id, shared: shared.clone() }) {
+                    st.streams.insert(id, StreamState::new());
+                    st.ack_now(id);
+                } else {
+                    st.remember_closed(id, 1, true);
+                    st.control(encode(KIND_RST, id, 0, &[]));
                 }
             }
         }
         KIND_DATA => st.on_data(id, frame.seq, frame.payload, false),
         KIND_FIN => st.on_data(id, frame.seq, Bytes::new(), true),
+        KIND_DATAGRAM => st.on_datagram(id, frame.seq, frame.payload),
+        KIND_ACK if id == DATAGRAMS => st.on_datagram_ack(AckInfo::decode(&frame.payload), now),
         KIND_ACK => st.on_ack(id, frame.seq, AckInfo::decode(&frame.payload), now),
         KIND_RST => {
             st.discard_tx(id);
@@ -881,11 +1048,15 @@ impl Drop for MuxGuard {
     }
 }
 
+type UdpAccepted = mpsc::Receiver<(Target, TsubasaUdp)>;
+
 /// 一个会话上的多路复用器。最后一个副本丢弃时会话结束，还开着的流随之出错。
 #[derive(Clone)]
 pub struct TsubasaMux {
     shared: Arc<Shared>,
     next_stream_id: Arc<AtomicU32>,
+    /// 服务端：客户端打开的 UDP 流。
+    udp: Option<Arc<tokio::sync::Mutex<UdpAccepted>>>,
     _guard: Arc<MuxGuard>,
 }
 
@@ -901,10 +1072,20 @@ impl TsubasaMux {
         let rx = shared.clone();
         let t2 = tokio::spawn(async move {
             client.stream_mode().await;
+            let mut check = tokio::time::interval(Duration::from_secs(5));
+            check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let pkt = tokio::select! {
                     p = client.recv() => p,
                     _ = rx.closed.notified() => break,
+                    // 还开着流就保活：服务端 180 秒收不到包会清掉会话，NAT 过期得更早
+                    _ = check.tick() => {
+                        let open = !rx.lock().streams.is_empty();
+                        if open && matches!(client.check_liveness().await, Err(e) if e.kind() == io::ErrorKind::TimedOut) {
+                            break;
+                        }
+                        continue;
+                    }
                 };
                 let Ok(pkt) = pkt else { break };
                 if let Some(frame) = MuxFrame::decode(pkt) {
@@ -913,13 +1094,15 @@ impl TsubasaMux {
             }
             rx.close();
         });
-        Self::build(shared, 1, vec![t1, t2])
+        Self::build(shared, 1, vec![t1, t2], None)
     }
 
     /// 基于服务端接入的 [`TsubasaServerStream`] 创建服务端多路复用器，返回 `(mux, accepted_streams_rx)`。
     pub fn from_server(server: TsubasaServerStream) -> (Self, mpsc::Receiver<(Target, TsubasaStream)>) {
         let server = Arc::new(server);
         let (accept_tx, accept_rx) = mpsc::channel(256);
+        let (udp_tx, udp_rx) = mpsc::channel(256);
+        let accept = Accept { tcp: accept_tx, udp: udp_tx };
         let shared = Shared::new();
         let tx = server.clone();
         let t1 = tokio::spawn(send_loop(shared.clone(), move |pkt, congested| {
@@ -936,17 +1119,17 @@ impl TsubasaMux {
                 };
                 let Some(pkt) = pkt else { break };
                 if let Some(frame) = MuxFrame::decode(pkt) {
-                    handle_incoming(&rx, frame, Some(&accept_tx));
+                    handle_incoming(&rx, frame, Some(&accept));
                 }
             }
             rx.close();
         });
-        (Self::build(shared, 2, vec![t1, t2]), accept_rx)
+        (Self::build(shared, 2, vec![t1, t2], Some(udp_rx)), accept_rx)
     }
 
-    fn build(shared: Arc<Shared>, first_id: u32, tasks: Vec<tokio::task::JoinHandle<()>>) -> Self {
+    fn build(shared: Arc<Shared>, first_id: u32, tasks: Vec<tokio::task::JoinHandle<()>>, udp: Option<UdpAccepted>) -> Self {
         let guard = Arc::new(MuxGuard { shared: shared.clone(), tasks });
-        Self { shared, next_stream_id: Arc::new(AtomicU32::new(first_id)), _guard: guard }
+        Self { shared, next_stream_id: Arc::new(AtomicU32::new(first_id)), udp: udp.map(|r| Arc::new(tokio::sync::Mutex::new(r))), _guard: guard }
     }
 
     /// 客户端打开一条新流并发送目标地址。会话已断时返回错误，调用方应重新建连。
@@ -970,8 +1153,27 @@ impl TsubasaMux {
         Ok(TsubasaStream { id, shared: self.shared.clone() })
     }
 
+    /// 客户端打开一条到 `target` 的 UDP 流。需要服务端 0.3.0 以上；更老的服务端会很快把流关掉。
+    pub async fn open_udp(&self, target: &Target) -> io::Result<TsubasaUdp> {
+        let host = match &target.host {
+            Host::Ip(ip) => format!("{UDP_PREFIX}{ip}"),
+            Host::Domain(d) => format!("{UDP_PREFIX}{}", d.as_str()),
+        };
+        Ok(TsubasaUdp(self.open_stream(&Target::domain(&host, target.port)?).await?))
+    }
+
+    /// 服务端等客户端打开下一条 UDP 流；会话结束后（以及在客户端）返回 `None`。
+    pub async fn accept_udp(&self) -> Option<(Target, TsubasaUdp)> {
+        self.udp.as_ref()?.lock().await.recv().await
+    }
+
     pub fn is_closed(&self) -> bool {
         self.shared.lock().dead
+    }
+
+    /// 多久没收到对端的包。没有流时不保活，闲置太久的会话服务端可能已经清掉，应重新建连。
+    pub fn idle(&self) -> Duration {
+        self.shared.lock().heard.elapsed()
     }
 
     pub fn stats(&self) -> MuxStats {
@@ -1039,6 +1241,46 @@ fn parse_socks_target(buf: &mut &[u8]) -> io::Result<Target> {
     let port = u16::from_be_bytes([buf[0], buf[1]]);
     *buf = &buf[2..];
     Ok(Target { host, port })
+}
+
+/// 一条到固定目标的 UDP 流：数据报可能丢、可能乱序，不会重传。放掉即关闭。
+pub struct TsubasaUdp(TsubasaStream);
+
+impl TsubasaUdp {
+    /// 发一个数据报，不等待。线路忙不过来时，排队太久的会被丢掉。
+    pub fn send(&self, data: &[u8]) -> io::Result<()> {
+        if data.len() > MAX_DATAGRAM {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut st = self.0.shared.lock();
+        if st.streams.get(&self.0.id).is_none_or(|s| s.failed.is_some()) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if st.datagrams.queue.len() >= DATAGRAM_QUEUE {
+            st.datagrams.queue.pop_front();
+        }
+        st.datagrams.queue.push_back((Instant::now(), self.0.id, Bytes::copy_from_slice(data)));
+        drop(st);
+        self.0.shared.wake.notify_one();
+        Ok(())
+    }
+
+    /// 收一个数据报；对端关掉这条流或会话断开后返回 `None`。同时只能有一处在等。
+    pub async fn recv(&self) -> Option<Bytes> {
+        std::future::poll_fn(|cx| {
+            let mut st = self.0.shared.lock();
+            let Some(s) = st.streams.get_mut(&self.0.id) else { return Poll::Ready(None) };
+            if let Some(d) = s.datagrams.pop_front() {
+                return Poll::Ready(Some(d));
+            }
+            if s.failed.is_some() || s.rx_done() {
+                return Poll::Ready(None);
+            }
+            s.read_waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
 }
 
 /// 一条可靠、按序的双向字节流。放掉后已写入的数据仍会送完。

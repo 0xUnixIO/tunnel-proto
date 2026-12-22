@@ -1,6 +1,6 @@
 [package]
 name = "tunnel-proto"
-version = "0.2.4"
+version = "0.3.0"
 edition = "2024"
 publish = false
 description = "隧道协议 SDK：AnyTLS、Shadowsocks 2022、UoT，服务端与客户端共用"
@@ -11,9 +11,15 @@ repository = "https://github.com/0xUnixIO/tunnel-proto"
 crate-type = ["rlib", "staticlib"]
 
 [features]
-default = []
-ffi = []
-cli = ["dep:clap", "dep:tracing", "dep:tracing-subscriber", "tokio/rt-multi-thread", "tokio/signal"]
+# 每个协议一个功能。只用其中几个时关掉 default-features，免得编译用不到的依赖。
+default = ["anytls", "nyx", "ss", "tailscale", "tsubasa"]
+anytls = ["dep:md-5", "dep:sha2"]
+nyx = ["dep:base64", "dep:blake3", "dep:rand"]
+ss = ["dep:base64", "dep:rand", "dep:shadowsocks"]
+tailscale = ["dep:blake2", "dep:boringtun", "dep:chacha20poly1305", "dep:crypto_box", "dep:rand", "dep:serde", "dep:serde_json", "dep:x25519-dalek"]
+tsubasa = ["dep:argon2", "dep:aws-lc-rs", "dep:hkdf", "dep:ml-kem", "dep:rand", "dep:sha2", "dep:socket2", "dep:x25519-dalek"]
+ffi = ["ss"]
+cli = ["tsubasa", "dep:clap", "dep:tracing", "dep:tracing-subscriber", "tokio/rt-multi-thread", "tokio/signal"]
 
 [[bin]]
 name = "tsubasa-client"
@@ -26,29 +32,29 @@ path = "src/bin/tsubasa_server.rs"
 required-features = ["cli"]
 
 [dependencies]
-argon2 = "0.5"
-aws-lc-rs = "1"
-base64 = "0.22"
-blake2 = "0.10"
-blake3 = "1.8"
-boringtun = "0.7"
+argon2 = { version = "0.5", optional = true }
+aws-lc-rs = { version = "1", optional = true }
+base64 = { version = "0.22", optional = true }
+blake2 = { version = "0.10", optional = true }
+blake3 = { version = "1.8", optional = true }
+boringtun = { version = "0.7", optional = true }
 bytes = "1"
-chacha20poly1305 = "0.10"
+chacha20poly1305 = { version = "0.10", optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
-crypto_box = "0.9"
-hkdf = "0.12"
-md-5 = "0.10"
-ml-kem = { version = "0.2", features = ["deterministic"] }
-rand = "0.10"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-shadowsocks = { version = "1.25", default-features = false, features = ["aead-cipher-2022"] }
-socket2 = "0.6"
+crypto_box = { version = "0.9", optional = true }
+hkdf = { version = "0.12", optional = true }
+md-5 = { version = "0.10", optional = true }
+ml-kem = { version = "0.2", features = ["deterministic"], optional = true }
+rand = { version = "0.10", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+shadowsocks = { version = "1.25", default-features = false, features = ["aead-cipher-2022"], optional = true }
+socket2 = { version = "0.6", optional = true }
 tokio = { version = "1", features = ["io-util", "net", "sync", "time", "macros", "rt"] }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "2", features = ["static_secrets"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
