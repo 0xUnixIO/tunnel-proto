@@ -4,8 +4,11 @@ pub mod padding;
 pub mod server;
 
 use std::collections::HashMap;
+use std::io;
 
+use bytes::BytesMut;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// 帧头：命令 1 字节，流号 4 字节，负载长度 2 字节。
 pub const HEADER: usize = 7;
@@ -64,5 +67,56 @@ impl Settings {
     }
     pub fn version(&self) -> u32 {
         self.get("v").and_then(|v| v.parse().ok()).unwrap_or(1)
+    }
+}
+
+/// 多条流共用的连接的写端。
+///
+/// [`write_frame`](Self::write_frame) 可以随时取消：没写完的部分留在这里，下一次写入先把它补完，
+/// 所以一条流中途结束不会让后面的帧错位。
+pub struct FrameWriter<W> {
+    io: W,
+    left: BytesMut,
+}
+
+/// 丢弃时把还没写出的部分存回去。
+struct Unsent<'a> {
+    left: &'a mut BytesMut,
+    frame: &'a [u8],
+}
+
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        self.left.extend_from_slice(self.frame);
+    }
+}
+
+impl<W: AsyncWrite + Unpin> FrameWriter<W> {
+    pub fn new(io: W) -> Self {
+        Self { io, left: BytesMut::new() }
+    }
+
+    /// 写出一个或多个完整的帧并刷新。
+    pub async fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        if !self.left.is_empty() {
+            // 先并到一起再写，这样在补写途中被取消，这一帧也不会丢
+            self.left.extend_from_slice(frame);
+            self.io.write_all_buf(&mut self.left).await?;
+            self.left = BytesMut::new();
+        } else {
+            let mut rest = Unsent { left: &mut self.left, frame };
+            while !rest.frame.is_empty() {
+                let n = self.io.write(rest.frame).await?;
+                if n == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                rest.frame = &rest.frame[n..];
+            }
+        }
+        self.io.flush().await
+    }
+
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        self.io.shutdown().await
     }
 }

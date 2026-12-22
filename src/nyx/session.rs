@@ -123,19 +123,22 @@ where
 
     /// 发送干扰/保活帧（对端透明忽略）。
     pub async fn send_noise(&mut self, len: usize) -> Result<(), Error> {
+        self.io.write_all_buf(&mut self.write_buf).await?;
         let pad_len = len.min(u8::MAX as usize);
         encode_micro_frame(&mut self.masks.tx, &mut self.tx_last_stream, 0, FLAG_NOISE, &[], pad_len, &mut self.write_buf)?;
-        self.io.write_all(&self.write_buf).await?;
+        self.io.write_all_buf(&mut self.write_buf).await?;
         Ok(())
     }
 
     async fn send_raw(&mut self, stream_id: u32, flags: u8, payload: &[u8]) -> Result<(), Error> {
+        // 上一次写到一半被取消的话，先把那一帧补完：掩码已经往前走了，不能丢
+        self.io.write_all_buf(&mut self.write_buf).await?;
         let pad_len = self.padding.pad_len(self.tx_frames, self.tx_payload_bytes);
         self.tx_frames = self.tx_frames.saturating_add(1);
         self.tx_payload_bytes = self.tx_payload_bytes.saturating_add(payload.len() as u64);
 
         encode_micro_frame(&mut self.masks.tx, &mut self.tx_last_stream, stream_id, flags, payload, pad_len, &mut self.write_buf)?;
-        self.io.write_all(&self.write_buf).await?;
+        self.io.write_all_buf(&mut self.write_buf).await?;
         Ok(())
     }
 
@@ -378,12 +381,14 @@ impl<W: AsyncWrite + Unpin> NyxWriter<W> {
     }
 
     async fn send_raw(&mut self, stream_id: u32, flags: u8, payload: &[u8]) -> Result<(), Error> {
+        // 上一次写到一半被取消的话，先把那一帧补完：掩码已经往前走了，不能丢
+        self.io.write_all_buf(&mut self.write_buf).await?;
         let pad_len = self.padding.pad_len(self.tx_frames, self.tx_payload_bytes);
         self.tx_frames = self.tx_frames.saturating_add(1);
         self.tx_payload_bytes = self.tx_payload_bytes.saturating_add(payload.len() as u64);
 
         encode_micro_frame(&mut self.tx_mask, &mut self.tx_last_stream, stream_id, flags, payload, pad_len, &mut self.write_buf)?;
-        self.io.write_all(&self.write_buf).await?;
+        self.io.write_all_buf(&mut self.write_buf).await?;
         Ok(())
     }
 }
@@ -501,5 +506,29 @@ mod tests {
         let f = server.recv().await.unwrap();
         assert_eq!(f.stream_id, 1);
         assert_eq!(f.payload, b"ok");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_write_is_finished_by_the_next() {
+        let (psk, exporter, cfg) = (b"psk", [1u8; 32], HandshakeConfig::default());
+        let (c_io, s_io) = tokio::io::duplex(1024);
+        let replay = ReplayCache::new(1);
+        let (c, s) = tokio::join!(
+            NyxSession::connect(c_io, psk, &exporter, &cfg, PaddingPolicy::None),
+            NyxSession::accept(s_io, psk, &exporter, cfg.header_name, &replay, PaddingPolicy::None),
+        );
+        let (_r, mut w) = s.unwrap().into_split();
+        let (mut r, _w) = c.unwrap().into_split();
+        let big = vec![7u8; 9000];
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), w.send_data(1, &big)).await.is_err());
+        let t = tokio::spawn(async move {
+            w.send_data(2, b"next").await.unwrap();
+            w.flush().await.unwrap();
+        });
+        let f = r.recv().await.unwrap();
+        assert_eq!((f.stream_id, f.payload), (1, &big[..]));
+        let f = r.recv().await.unwrap();
+        assert_eq!((f.stream_id, f.payload), (2, &b"next"[..]));
+        t.await.unwrap();
     }
 }

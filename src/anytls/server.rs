@@ -14,11 +14,11 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::{AUTH_LEN, Cmd, HEADER, MAX_PAYLOAD, Settings, padding::Scheme, put_header};
+use super::{AUTH_LEN, Cmd, FrameWriter, HEADER, MAX_PAYLOAD, Settings, padding::Scheme, put_header};
 use crate::addr::invalid;
 
 /// 拆开连接开头的认证头：密码哈希，和随后要用 [`skip_padding`] 跳过的填充长度。
@@ -68,8 +68,8 @@ impl Default for Options {
 }
 
 struct Shared<W> {
-    writer: Mutex<W>,
-    /// 有一帧没写完整就被取消，之后的数据都会错位，只能整条连接作废。
+    writer: Mutex<FrameWriter<W>>,
+    /// 写超时、出错或会话已收尾，之后不再写。
     torn: AtomicBool,
     v2: AtomicBool,
     write_timeout: Duration,
@@ -81,16 +81,11 @@ impl<W: AsyncWrite + Unpin> Shared<W> {
         if self.torn.load(Acquire) {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        // 先置位，完整写完才清掉：中途超时、出错或被取消都会留下标记。
-        self.torn.store(true, Release);
-        timeout(self.write_timeout, async {
-            w.write_all(frame).await?;
-            w.flush().await
-        })
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-        self.torn.store(false, Release);
-        Ok(())
+        let done = timeout(self.write_timeout, w.write_frame(frame)).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        if done.is_err() {
+            self.torn.store(true, Release);
+        }
+        done
     }
 
     async fn control(&self, cmd: Cmd, stream: u32, data: &[u8]) -> io::Result<()> {
@@ -251,7 +246,12 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let shared = Arc::new(Shared { writer: Mutex::new(writer), torn: AtomicBool::new(false), v2: AtomicBool::new(false), write_timeout: opts.write_timeout });
+    let shared = Arc::new(Shared {
+        writer: Mutex::new(FrameWriter::new(writer)),
+        torn: AtomicBool::new(false),
+        v2: AtomicBool::new(false),
+        write_timeout: opts.write_timeout,
+    });
     let mut session = Session { opts, shared: shared.clone(), streams: HashMap::new(), sweep_at: 8, ready: false };
     let result = session.run(&mut reader, &mut on_settings, &mut on_open).await;
     drop(session);
@@ -411,6 +411,7 @@ impl<W: AsyncWrite + Unpin> Session<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
     use tokio::io::{DuplexStream, WriteHalf, duplex, split};
 
     type S = Stream<WriteHalf<DuplexStream>>;
@@ -587,7 +588,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_write_poisons_the_connection() {
+    async fn a_cancelled_write_is_finished_by_the_next() {
         let opts = Options::default();
         let (client, server) = duplex(64);
         let (tx, mut streams) = mpsc::unbounded_channel::<S>();
@@ -604,6 +605,12 @@ mod tests {
         let w = streams.recv().await.unwrap().writer();
         let mut big = vec![0u8; HEADER + 5000];
         assert!(timeout(Duration::from_millis(50), w.send_prefixed(&mut big)).await.is_err());
-        assert!(w.send_prefixed(&mut big).await.is_err());
+        // 客户端重新开始收：被取消的那一帧仍然完整，后面的帧不错位
+        let t = tokio::spawn(async move { w.finish().await });
+        let mut got = vec![0u8; HEADER + 5000 + HEADER];
+        timeout(Duration::from_secs(5), cr.read_exact(&mut got)).await.unwrap().unwrap();
+        assert_eq!(got[..HEADER + 5000], frame(Cmd::Push, 1, &[0; 5000]));
+        assert_eq!(got[HEADER + 5000..], frame(Cmd::Fin, 1, b""));
+        t.await.unwrap().unwrap();
     }
 }
