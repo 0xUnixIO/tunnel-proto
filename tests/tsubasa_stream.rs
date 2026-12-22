@@ -94,7 +94,12 @@ async fn pair(l: Line) -> Pair {
     let listener = TsubasaServer::bind(vec![addr], cfg.clone()).await.unwrap();
     let (via, traffic) = line(addr, l).await;
     let client = TsubasaClient::connect(via, cfg).await.unwrap();
-    let (server, accept) = TsubasaMux::from_server(listener.accept().await.unwrap());
+    // 握手应答丢了客户端会重新握手，服务端留下作废的会话；客户端用的是最后一个
+    let mut session = listener.accept().await.unwrap();
+    while let Ok(Ok(newer)) = timeout(Duration::ZERO, listener.accept()).await {
+        session = newer;
+    }
+    let (server, accept) = TsubasaMux::from_server(session);
     Pair { client: TsubasaMux::from_client(Arc::new(client)), server, accept, traffic, _listener: listener }
 }
 

@@ -70,7 +70,12 @@ pub(super) struct RateControl {
     // 发送节奏
     credit: f64,
     credit_at: Instant,
+    /// 上次说好要等到的时刻，据此知道定时器迟到了多久。
+    wake_at: Option<Instant>,
 }
+
+/// 定时器最多按迟到这么久来补（Windows 上常见 15.6 ms）。
+const MAX_TIMER_LAG: Duration = Duration::from_millis(20);
 
 impl RateControl {
     pub fn new(now: Instant) -> Self {
@@ -99,6 +104,7 @@ impl RateControl {
             cycle_at: now,
             credit: INITIAL_WINDOW as f64,
             credit_at: now,
+            wake_at: None,
         }
     }
 
@@ -170,11 +176,18 @@ impl RateControl {
     /// 按节奏现在能不能发；不能时返回要等多久。
     pub fn pace(&mut self, now: Instant) -> Result<(), Duration> {
         let rate = self.pacing_rate();
-        // 定时器精度约 1 ms，每次醒来放行几毫秒的量
-        let burst = (rate * 0.004).max(16.0 * 1200.0);
-        self.credit = (self.credit + rate * now.saturating_duration_since(self.credit_at).as_secs_f64()).min(burst);
+        // 每次醒来放行几毫秒的量；定时器醒晚了，晚的那段也补上，否则精度粗的系统上发不满
+        let lag = self.wake_at.take().map_or(Duration::ZERO, |at| now.saturating_duration_since(at)).min(MAX_TIMER_LAG);
+        let burst = (rate * 0.004).max(16.0 * 1200.0) + rate * lag.as_secs_f64();
+        let earned = self.credit + rate * now.saturating_duration_since(self.credit_at).as_secs_f64();
+        self.credit = self.credit.max(earned.min(burst));
         self.credit_at = now;
-        if self.credit > 0.0 { Ok(()) } else { Err(Duration::from_secs_f64((1200.0 - self.credit) / rate).max(Duration::from_millis(1))) }
+        if self.credit > 0.0 {
+            return Ok(());
+        }
+        let wait = Duration::from_secs_f64((1200.0 - self.credit) / rate).max(Duration::from_millis(1));
+        self.wake_at = Some(now + wait);
+        Err(wait)
     }
 
     pub fn on_send(&mut self, size: usize, inflight: usize, now: Instant) -> SendMark {
@@ -309,5 +322,43 @@ impl RateControl {
         self.filled = false;
         self.overfull = false;
         self.mode = Mode::Startup;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 按 `rate` 发 2 秒，定时器总是拖到 `tick` 的整数倍才醒，返回实际速率与 `rate` 之比。
+    fn paced(rate: f64, tick: Duration) -> f64 {
+        let start = Instant::now();
+        let mut rc = RateControl::new(start);
+        rc.bw.push_back((0, rate));
+        rc.mode = Mode::Steady;
+        let (mut now, mut sent) = (start, 0);
+        while now - start < Duration::from_secs(2) {
+            match rc.pace(now) {
+                Ok(()) => {
+                    rc.on_send(1200, 1, now);
+                    sent += 1200;
+                }
+                Err(wait) => {
+                    let ticks = ((now - start + wait).as_secs_f64() / tick.as_secs_f64() - 1e-6).ceil();
+                    now = start + tick.mul_f64(ticks);
+                }
+            }
+        }
+        sent as f64 / 2.0 / rate
+    }
+
+    /// Windows 的定时器约 15.6 ms 才醒一次，不能因此发不满。
+    #[test]
+    fn coarse_timers_do_not_slow_sending() {
+        for rate in [0.2e6, 2.5e6, 25e6] {
+            for tick in [1000, 15_600] {
+                let got = paced(rate, Duration::from_micros(tick));
+                assert!((0.95..1.1).contains(&got), "速率 {rate}、定时器 {tick} µs：发到 {got:.2} 倍");
+            }
+        }
     }
 }
