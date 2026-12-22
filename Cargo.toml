@@ -1,6 +1,6 @@
 [package]
 name = "tunnel-proto"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 publish = false
 description = "隧道协议 SDK：AnyTLS、Shadowsocks 2022、UoT，服务端与客户端共用"
@@ -44,6 +44,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 shadowsocks = { version = "1.25", default-features = false, features = ["aead-cipher-2022"] }
+socket2 = "0.6"
 tokio = { version = "1", features = ["io-util", "net", "sync", "time", "macros", "rt"] }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }

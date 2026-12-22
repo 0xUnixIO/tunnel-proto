@@ -13,6 +13,7 @@ pub mod frame;
 pub mod handshake;
 pub mod obfs;
 pub mod paths;
+mod rate;
 pub mod reorder;
 pub mod session;
 pub mod shaping;

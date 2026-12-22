@@ -13,6 +13,27 @@ use super::crypto::{ReplayWindow, pack_counter, unpack_counter};
 
 pub const MAX_PATHS: usize = 16;
 
+/// 丢包率估计：应到和实到的包数，按包数衰减，约以最近一千个包为准。
+/// 先各自累计再相除，乱序或一次报告里多到几个包不会被当成丢包。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LossMeter {
+    expected: f64,
+    arrived: f64,
+}
+
+impl LossMeter {
+    fn add(&mut self, expected: u64, arrived: u64) {
+        let keep = (-(expected as f64) / 1000.0).exp();
+        self.expected = self.expected * keep + expected as f64;
+        self.arrived = self.arrived * keep + arrived as f64;
+    }
+
+    /// 丢包率；样本太少时为 0。
+    pub fn loss(&self) -> f64 {
+        if self.expected < 32.0 { 0.0 } else { (1.0 - self.arrived / self.expected).clamp(0.0, 1.0) }
+    }
+}
+
 /// 单条路径的双向状态。
 pub struct PathState {
     pub id: u8,
@@ -33,9 +54,14 @@ pub struct PathState {
     /// 发送统计（用于对比对端 ACK 计算丢包率与 RTT）。
     pub tx_packets: u64,
     pub tx_sent_times: HashMap<u64, Instant>,
-    pub last_ack_peer_packets: u64,
-    pub last_tx_at_ack: u64,
-    pub loss_ewma: f64,
+    last_ack_peer_packets: u64,
+    last_acked_sent: u64,
+    /// 发送方向的丢包（对端报告的收包数对比到那时为止发出的包数）。
+    pub tx_loss: LossMeter,
+    /// 收过对端的报告，`tx_loss` 可用。
+    pub tx_reported: bool,
+    /// 接收方向的丢包（按包序号的缺口算）。
+    pub rx_loss: LossMeter,
     pub rtt_ms_ewma: f64,
     pub active: bool,
 }
@@ -57,8 +83,10 @@ impl PathState {
             tx_packets: 0,
             tx_sent_times: HashMap::new(),
             last_ack_peer_packets: 0,
-            last_tx_at_ack: 0,
-            loss_ewma: 0.0,
+            last_acked_sent: 0,
+            tx_loss: LossMeter::default(),
+            tx_reported: false,
+            rx_loss: LossMeter::default(),
             rtt_ms_ewma: 50.0,
             active: peer_addr.is_some(),
         }
@@ -86,6 +114,10 @@ impl PathState {
         if !self.rx_window[p].accept(seq) {
             return false;
         }
+        // 新的最高序号带来它与上一个之间的缺口；切换 phase 后序号从 0 重新开始
+        let (top_phase, _, top) = unpack_counter(self.rx_highest_counter);
+        let expected = if self.rx_packets == 0 || phase != top_phase { 1 } else { seq.saturating_sub(top) };
+        self.rx_loss.add(expected, 1);
         if counter >= self.rx_highest_counter || self.peer_addr.is_none() {
             if self.peer_addr != Some(from_addr) {
                 self.peer_addr = Some(from_addr);
@@ -111,19 +143,20 @@ impl PathState {
             let rtt_ms = rtt_us / 1000.0;
             self.rtt_ms_ewma = self.rtt_ms_ewma * 0.75 + rtt_ms * 0.25;
         }
-        let d_tx = self.tx_packets.saturating_sub(self.last_tx_at_ack);
-        let d_rx = peer_rx_packets.saturating_sub(self.last_ack_peer_packets);
-        if d_tx >= 8 {
-            let sample_loss = if d_rx >= d_tx { 0.0 } else { (d_tx - d_rx) as f64 / d_tx as f64 };
-            self.loss_ewma = self.loss_ewma * 0.7 + sample_loss * 0.3;
-            self.last_tx_at_ack = self.tx_packets;
+        // 只算到对端报告的那个包为止：之后发的还在路上，不是丢了
+        let (phase, _, seq) = unpack_counter(counter);
+        let sent = if phase & 1 == 1 { self.tx_seq[0] + seq + 1 } else { seq + 1 };
+        if sent > self.last_acked_sent && peer_rx_packets >= self.last_ack_peer_packets {
+            self.tx_loss.add(sent - self.last_acked_sent, peer_rx_packets - self.last_ack_peer_packets);
+            self.tx_reported = true;
+            self.last_acked_sent = sent;
             self.last_ack_peer_packets = peer_rx_packets;
         }
     }
 
     /// 路径综合评分（越低越好：优先低丢包，其次低延迟）。
     pub fn score(&self) -> f64 {
-        self.loss_ewma * 1000.0 + self.rtt_ms_ewma * 0.1
+        self.tx_loss.loss() * 1000.0 + self.rtt_ms_ewma * 0.1
     }
 }
 
@@ -153,9 +186,14 @@ impl PathTable {
             .unwrap_or(0)
     }
 
-    /// 返回当前全会话的综合估计丢包率。
-    pub fn estimated_loss(&self) -> f64 {
-        let best = self.best_path_id() as usize;
-        self.paths[best].loss_ewma
+    /// 发送方向的丢包率；还没收到对端报告时为 `None`。
+    pub fn tx_loss(&self) -> Option<f64> {
+        let p = &self.paths[self.best_path_id() as usize];
+        p.tx_reported.then(|| p.tx_loss.loss())
+    }
+
+    /// 接收方向的丢包率，取各路径中最高的。
+    pub fn rx_loss(&self) -> f64 {
+        self.paths.iter().map(|p| p.rx_loss.loss()).fold(0.0, f64::max)
     }
 }

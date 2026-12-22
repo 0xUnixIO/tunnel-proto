@@ -34,6 +34,11 @@ impl ReorderBuffer {
         }
     }
 
+    /// 不再排序，之后收到就递交（仍去重）。只有已经存着的包等到期后递交。
+    pub fn disable(&mut self) {
+        self.enabled = false;
+    }
+
     /// 插入一个已解码的应用层数据报 `(seq, data)`，返回当前可按序递交的数据报列表。
     pub fn push(&mut self, seq: u32, data: Vec<u8>) -> Vec<Vec<u8>> {
         let now = Instant::now();

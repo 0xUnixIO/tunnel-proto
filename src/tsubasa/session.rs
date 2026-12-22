@@ -35,6 +35,7 @@ pub struct TsubasaConfig {
     pub harq: bool,
     pub fec_gen: usize,
     pub fec_min: usize,
+    /// 每批数据允许的残余丢包概率。剩下的由 HARQ 和可靠流层重传，定得过低只会白占带宽。
     pub fec_target: f64,
     pub reorder: bool,
     pub obfs: bool,
@@ -59,7 +60,7 @@ impl TsubasaConfig {
             harq: true,
             fec_gen: 16,
             fec_min: 0,
-            fec_target: 0.001,
+            fec_target: 0.02,
             reorder: true,
             obfs: false,
             prefix_style: PrefixStyle::TlsRecord,
@@ -70,6 +71,30 @@ impl TsubasaConfig {
             paths: 1,
         }
     }
+}
+
+/// 套接字缓冲想要的大小。系统默认约 200 KB，只够存两百来个包，一次突发就会丢；
+/// 实际能给多少受系统上限（Linux 的 `net.core.rmem_max`）限制。
+const SOCKET_BUFFER: usize = 4 << 20;
+
+fn grow_buffers(s: &UdpSocket) {
+    let s = socket2::SockRef::from(s);
+    let _ = s.set_recv_buffer_size(SOCKET_BUFFER);
+    let _ = s.set_send_buffer_size(SOCKET_BUFFER);
+}
+
+/// 依次发出，返回第一个之外的字节数。
+async fn send_packets(sockets: &[UdpSocket], packets: Vec<OutgoingPacket>) -> io::Result<usize> {
+    let mut extra = 0;
+    for (i, (sidx, peer, pkt)) in packets.into_iter().enumerate() {
+        if let Some(addr) = peer {
+            sockets[sidx % sockets.len()].send_to(&pkt, addr).await?;
+        }
+        if i > 0 {
+            extra += pkt.len();
+        }
+    }
+    Ok(extra)
 }
 
 /// 单个待发送的网络包：`(local_socket_idx, peer_addr, wire_bytes)`。
@@ -144,6 +169,8 @@ struct SessionCore {
     next_msg_id: u16,
     peer_repairs: usize,
     peer_harq: bool,
+    /// 线路正在排队：此时丢包是塞出来的，加冗余只会更塞。
+    congested: bool,
     last_fec_flush: Instant,
     last_periodic: Instant,
     last_rx: Instant,
@@ -180,6 +207,7 @@ impl SessionCore {
             next_msg_id: 1,
             peer_repairs: cfg.fec_min,
             peer_harq: cfg.harq,
+            congested: false,
             last_fec_flush: Instant::now(),
             last_periodic: Instant::now(),
             last_rx: Instant::now(),
@@ -327,7 +355,12 @@ impl SessionCore {
         if k == 0 {
             return Vec::new();
         }
-        let num_repairs = self.peer_repairs.max(self.cfg.fec_min);
+        // 按自己发送方向的丢包率和这一批的实际大小定冗余；还没有报告时按对端要求的
+        let num_repairs = match self.paths.tx_loss() {
+            _ if self.congested => self.cfg.fec_min,
+            Some(loss) => adaptive_repairs(loss, k, self.cfg.fec_min, self.cfg.fec_target),
+            None => self.peer_repairs.min(k).max(self.cfg.fec_min),
+        };
         let Some((gen_id, k_u16, e_u16, repairs)) = self.fec_enc.flush(num_repairs) else {
             return Vec::new();
         };
@@ -468,7 +501,8 @@ impl SessionCore {
                 if (path as usize) < MAX_PATHS {
                     self.paths.paths[path as usize].on_ack(counter, packets, held);
                     if self.cfg.fec {
-                        let loss = self.paths.estimated_loss();
+                        // 对端往这边发的丢包率，决定要对端加多少冗余
+                        let loss = self.paths.rx_loss();
                         let req_repairs = adaptive_repairs(loss, self.cfg.fec_gen, self.cfg.fec_min, self.cfg.fec_target);
                         let loss_u16 = (loss.clamp(0.0, 1.0) * 65535.0) as u16;
                         let flags = if self.cfg.harq { FECCFG_FLAG_HARQ } else { 0 };
@@ -667,7 +701,9 @@ impl TsubasaClient {
         let bind_addr: SocketAddr = if server_addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
         let mut sockets = Vec::with_capacity(num_paths);
         for _ in 0..num_paths {
-            sockets.push(UdpSocket::bind(bind_addr).await?);
+            let s = UdpSocket::bind(bind_addr).await?;
+            grow_buffers(&s);
+            sockets.push(s);
         }
 
         let obfs = cfg.obfs.then(|| Obfuscator::new(&cfg.psk, cfg.prefix_style));
@@ -751,8 +787,15 @@ impl TsubasaClient {
             tokio::spawn(async move {
                 let mut rbuf = vec![0u8; 4096];
                 loop {
-                    let Ok((n, from)) = sockets_c[sock_idx].recv_from(&mut rbuf).await else {
-                        break;
+                    let res = tokio::select! {
+                        r = sockets_c[sock_idx].recv_from(&mut rbuf) => r,
+                        // 会话句柄已丢弃：结束任务，放掉套接字
+                        _ = tx_c.closed() => return,
+                    };
+                    // UDP 上的错误多是某次发送的 ICMP 回应（如对端端口不可达），不代表套接字坏了
+                    let Ok((n, from)) = res else {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
                     };
                     let raw = match &obfs_c {
                         Some(o) => match o.unwrap_in_place(&mut rbuf[..n]) {
@@ -787,6 +830,9 @@ impl TsubasaClient {
                 let mut interval = tokio::time::interval(Duration::from_millis(10));
                 loop {
                     interval.tick().await;
+                    if tx_c.is_closed() {
+                        return;
+                    }
                     let (deliveries, outgoing) = {
                         let mut g = core_c.lock().await;
                         g.poll_periodic()
@@ -809,16 +855,25 @@ impl TsubasaClient {
 
     /// 发送一个应用层 UDP 数据报。
     pub async fn send(&self, data: &[u8]) -> io::Result<()> {
+        let outgoing = self.core.lock().await.send_datagram(data);
+        send_packets(&self.sockets, outgoing).await.map(|_| ())
+    }
+
+    /// 交给可靠流层使用：收到就递交，不为缺口等待；缺的由流层重传，不再另外用 HARQ 补一遍。
+    pub(super) async fn stream_mode(&self) {
+        let mut core = self.core.lock().await;
+        core.reorder.disable();
+        core.cfg.harq = false;
+    }
+
+    /// 发送一个数据报，返回随它发出的冗余包的字节数。`congested` 表示线路正在排队。
+    pub(super) async fn send_stream(&self, data: &[u8], congested: bool) -> io::Result<usize> {
         let outgoing = {
-            let mut g = self.core.lock().await;
-            g.send_datagram(data)
+            let mut core = self.core.lock().await;
+            core.congested = congested;
+            core.send_datagram(data)
         };
-        for (sidx, peer, pkt) in outgoing {
-            if let Some(addr) = peer {
-                self.sockets[sidx % self.sockets.len()].send_to(&pkt, addr).await?;
-            }
-        }
-        Ok(())
+        send_packets(&self.sockets, outgoing).await
     }
 
     /// 接收一个已解密、纠错并重排后的应用层 UDP 数据报。
@@ -852,16 +907,25 @@ impl TsubasaServerStream {
     }
 
     pub async fn send(&self, data: &[u8]) -> io::Result<()> {
+        let outgoing = self.core.lock().await.send_datagram(data);
+        send_packets(&self.sockets, outgoing).await.map(|_| ())
+    }
+
+    /// 交给可靠流层使用：收到就递交，不为缺口等待；缺的由流层重传，不再另外用 HARQ 补一遍。
+    pub(super) async fn stream_mode(&self) {
+        let mut core = self.core.lock().await;
+        core.reorder.disable();
+        core.cfg.harq = false;
+    }
+
+    /// 发送一个数据报，返回随它发出的冗余包的字节数。`congested` 表示线路正在排队。
+    pub(super) async fn send_stream(&self, data: &[u8], congested: bool) -> io::Result<usize> {
         let outgoing = {
-            let mut g = self.core.lock().await;
-            g.send_datagram(data)
+            let mut core = self.core.lock().await;
+            core.congested = congested;
+            core.send_datagram(data)
         };
-        for (sidx, peer, pkt) in outgoing {
-            if let Some(addr) = peer {
-                self.sockets[sidx % self.sockets.len()].send_to(&pkt, addr).await?;
-            }
-        }
-        Ok(())
+        send_packets(&self.sockets, outgoing).await
     }
 
     pub async fn recv(&self) -> Option<Vec<u8>> {
@@ -945,6 +1009,7 @@ impl TsubasaServer {
         let mut ports = Vec::with_capacity(listen_addrs.len());
         for addr in listen_addrs {
             let s = UdpSocket::bind(addr).await?;
+            grow_buffers(&s);
             ports.push(s.local_addr()?.port());
             sockets.push(s);
         }
@@ -971,8 +1036,10 @@ impl TsubasaServer {
             let task = tokio::spawn(async move {
                 let mut rbuf = vec![0u8; 4096];
                 loop {
+                    // 某次发送引来的 ICMP 错误会从这里冒出来，不能因此停掉整个端口
                     let Ok((n, from)) = sockets_c[sock_idx].recv_from(&mut rbuf).await else {
-                        break;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
                     };
                     let raw = match &obfs_c {
                         Some(o) => match o.unwrap_in_place(&mut rbuf[..n]) {
@@ -1018,7 +1085,7 @@ impl TsubasaServer {
                                 core_state.paths.paths[0].local_socket_idx = sock_idx;
                                 core_state.server_ports = ports_c.clone();
                                 let core_arc = Arc::new(Mutex::new(core_state));
-                                let (tx_app, rx_app) = mpsc::channel(1024);
+                                let (tx_app, rx_app) = mpsc::channel(4096);
 
                                 {
                                     let mut sg = sessions_c.lock().await;
@@ -1034,8 +1101,8 @@ impl TsubasaServer {
                                     let mut interval = tokio::time::interval(Duration::from_millis(10));
                                     loop {
                                         interval.tick().await;
-                                        // 服务端已丢弃：结束会话，放掉套接字
-                                        if closed_p.load(Ordering::Relaxed) {
+                                        // 服务端或会话句柄已丢弃：结束会话，放掉套接字
+                                        if closed_p.load(Ordering::Relaxed) || tx_app.is_closed() {
                                             sessions_p.lock().await.remove(&sid);
                                             return;
                                         }
@@ -1050,10 +1117,7 @@ impl TsubasaServer {
                                             break;
                                         }
                                         for d in deliveries {
-                                            if tx_app.send(d).await.is_err() {
-                                                sessions_p.lock().await.remove(&sid);
-                                                return;
-                                            }
+                                            let _ = tx_app.try_send(d);
                                         }
                                         for (sidx, peer, pkt) in outgoing {
                                             if let Some(addr) = peer {
@@ -1071,7 +1135,8 @@ impl TsubasaServer {
                                     sockets: sockets_c.clone(),
                                     rx_app: Mutex::new(rx_app),
                                 };
-                                let _ = tx_accept_c.send(stream).await;
+                                // 排队的新会话太多：放弃这个，客户端会重新握手
+                                let _ = tx_accept_c.try_send(stream);
                             }
                             Err((_, _, refuse_pkt)) => {
                                 let wire = match &obfs_c {
@@ -1106,8 +1171,9 @@ impl TsubasaServer {
                         }
                         g.handle_packet(raw, from)
                     };
+                    // 应用来不及收就丢，和线路丢包一样；等它会卡住同端口的所有会话
                     for d in deliveries {
-                        let _ = tx_app.send(d).await;
+                        let _ = tx_app.try_send(d);
                     }
                     for (sidx, peer, pkt) in replies {
                         if let Some(addr) = peer {

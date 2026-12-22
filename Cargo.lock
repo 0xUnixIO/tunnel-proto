@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "tunnel-proto"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -1784,6 +1784,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shadowsocks",
+ "socket2",
  "tokio",
  "tracing",
  "tracing-subscriber",
