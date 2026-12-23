@@ -376,6 +376,8 @@ struct State {
     loss_due: Option<Instant>,
     last_send: Instant,
     heard: Instant,
+    /// 上次收到对端的包之后，第一次发数据的时刻。换线路、重传都不影响它。
+    asked: Option<Instant>,
     pto_count: u32,
     probes: u32,
     persist_due: Option<Instant>,
@@ -427,6 +429,7 @@ impl Shared {
                 loss_due: None,
                 last_send: now,
                 heard: now,
+                asked: None,
                 pto_count: 0,
                 probes: 0,
                 persist_due: None,
@@ -854,6 +857,7 @@ impl State {
             // 断线判断从有东西在途时算起
             self.heard = now;
         }
+        self.asked.get_or_insert(now);
         if self.stripes.is_none() {
             self.outstanding.insert(pn, Sent { stream, seq, at: now });
         }
@@ -1133,6 +1137,7 @@ fn handle_incoming(shared: &Arc<Shared>, frame: MuxFrame, accept: Option<&Accept
     let now = Instant::now();
     let mut st = shared.lock();
     st.heard = now;
+    st.asked = None;
     match frame.kind {
         stripe::KIND_PIECE | stripe::KIND_REPAIR => {
             let Some((_, rx)) = &mut st.stripes else { return };
@@ -1368,11 +1373,10 @@ impl TsubasaMux {
         self.shared.lock().heard.elapsed()
     }
 
-    /// 发出去的东西还在等确认时，多久没收到对端的任何包；没有在等就是 `None`。
+    /// 发出去数据之后，多久没收到对端的任何包；收到过了就是 `None`。
     /// 远超过往返时延就是线路不通了，不必等到会话自己断开。
     pub fn unanswered(&self) -> Option<Duration> {
-        let st = self.shared.lock();
-        st.waiting().then(|| st.heard.elapsed())
+        self.shared.lock().asked.map(|t| t.elapsed())
     }
 
     pub fn stats(&self) -> MuxStats {

@@ -379,6 +379,8 @@ fn silence(seed: u64) {
         kept.push(mux.open_stream(&to).await.unwrap());
         sleep(Duration::from_millis(2100)).await;
         assert!(mux.unanswered().is_some_and(|t| t >= Duration::from_secs(2)), "{:?}", mux.unanswered());
+        sleep(Duration::from_secs(10)).await;
+        assert!(mux.unanswered().is_some_and(|t| t >= Duration::from_secs(12)), "{:?}", mux.unanswered());
     });
 }
 
