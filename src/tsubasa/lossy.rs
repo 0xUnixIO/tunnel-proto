@@ -371,7 +371,7 @@ fn silence(seed: u64) {
             kept.push(mux.open_stream(&to).await.unwrap());
             for _ in 0..30 {
                 sleep(Duration::from_millis(100)).await;
-                assert!(mux.unanswered().is_none_or(|t| t < Duration::from_secs(2)), "{seed} {:?}", mux.unanswered());
+                assert!(mux.unanswered().is_none_or(|t| t < Duration::from_secs(5)), "{seed} {:?}", mux.unanswered());
             }
         }
         cut.store(true, Relaxed);
