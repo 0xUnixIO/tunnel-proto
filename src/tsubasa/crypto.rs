@@ -15,6 +15,8 @@ pub const PROTOCOL_VERSION: u8 = 1;
 
 /// 能力位：bit 0 = 后量子 ML-KEM-768 密钥交换。
 pub const CAP_PQ: u64 = 1 << 0;
+/// 流的数据按条带发（见 [`super::stripe`]），两端都支持才用。
+pub const CAP_STRIPES: u64 = 1 << 1;
 
 /// 滑动防重放窗口大小（位宽），容忍百包级网络乱序。
 pub const REPLAY_WINDOW_BITS: u64 = 8128;

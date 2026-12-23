@@ -1,7 +1,9 @@
 //! Tsubasa 帧编解码与分片重组（PROTOCOL.md 第 5 节）。
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 pub const FRAME_DATA: u8 = 0x01;
 pub const FRAME_FRAG: u8 = 0x02;

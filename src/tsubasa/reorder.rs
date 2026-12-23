@@ -4,7 +4,9 @@
 //! 避免隧道内层的 TCP 将乱序误判为丢包；超时后推进期望序号，迟到包在 1 秒去重窗口内仍可递交。
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 pub const DEFAULT_REORDER_HOLD: Duration = Duration::from_millis(40);
 pub const LATE_DEDUP_WINDOW: Duration = Duration::from_secs(1);

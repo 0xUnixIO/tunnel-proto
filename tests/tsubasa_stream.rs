@@ -77,6 +77,9 @@ async fn line(server: SocketAddr, l: Line) -> (SocketAddr, Arc<Traffic>) {
     (addr, traffic)
 }
 
+/// 看速度和时延的测试独占机器（写锁），别的测试抢 CPU 会让结果不准。
+static MACHINE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 struct Pair {
     client: TsubasaMux,
     server: TsubasaMux,
@@ -165,11 +168,13 @@ async fn both_ways(l: Line, total: usize) -> (Duration, Pair) {
 
 #[tokio::test]
 async fn bulk_transfer_is_intact_when_the_writer_outruns_the_line() {
+    let _shared = MACHINE.read().await;
     both_ways(FAST, 8 << 20).await;
 }
 
 #[tokio::test]
 async fn long_delay_and_loss() {
+    let _shared = MACHINE.read().await;
     let (took, p) = both_ways(Line { delay: Duration::from_millis(50), loss: 0.05, rate: f64::INFINITY }, 4 << 20).await;
     let wire = p.traffic.down.load(Relaxed) as f64 / (4 << 20) as f64;
     println!("用时 {took:?}，下行线上流量是数据的 {wire:.2} 倍，{:?}", p.server.stats());
@@ -178,6 +183,7 @@ async fn long_delay_and_loss() {
 
 #[tokio::test]
 async fn narrow_line_is_filled_but_not_flooded() {
+    let _alone = MACHINE.write().await;
     // 20 Mbps、80 ms 往返
     let (took, p) = both_ways(Line { delay: Duration::from_millis(40), loss: 0.0, rate: 2.5e6 }, 6 << 20).await;
     let mbps = (12 << 20) as f64 * 8e-6 / took.as_secs_f64();
@@ -189,6 +195,7 @@ async fn narrow_line_is_filled_but_not_flooded() {
 
 #[tokio::test]
 async fn slow_reader_holds_the_writer_and_other_streams_go_on() {
+    let _shared = MACHINE.read().await;
     let mut p = pair(FAST).await;
     let (mut c1, mut s1) = p.open().await;
     let written = Arc::new(AtomicU64::new(0));
@@ -215,6 +222,7 @@ async fn slow_reader_holds_the_writer_and_other_streams_go_on() {
 
 #[tokio::test]
 async fn finished_streams_go_quiet_and_are_forgotten() {
+    let _shared = MACHINE.read().await;
     let mut p = pair(Line { delay: Duration::from_millis(5), loss: 0.02, rate: f64::INFINITY }).await;
     for _ in 0..50 {
         let (mut c, mut s) = p.open().await;
@@ -239,6 +247,7 @@ async fn finished_streams_go_quiet_and_are_forgotten() {
 
 #[tokio::test]
 async fn abandoned_download_stops_the_sender() {
+    let _shared = MACHINE.read().await;
     let mut p = pair(FAST).await;
     let (mut c, mut s) = p.open().await;
     let writer = tokio::spawn(async move {
@@ -258,6 +267,7 @@ async fn abandoned_download_stops_the_sender() {
 
 #[tokio::test]
 async fn dropping_the_mux_fails_open_streams() {
+    let _shared = MACHINE.read().await;
     let mut p = pair(FAST).await;
     let (mut c, _s) = p.open().await;
     let mux = p.client.clone();
@@ -268,6 +278,7 @@ async fn dropping_the_mux_fails_open_streams() {
 
 #[tokio::test]
 async fn read_to_end_waits_for_the_rest() {
+    let _shared = MACHINE.read().await;
     let mut p = pair(Line { delay: Duration::from_millis(10), loss: 0.0, rate: f64::INFINITY }).await;
     let (mut c, mut s) = p.open().await;
     let mut got = Vec::new();
@@ -284,6 +295,7 @@ async fn open_udp(p: &Pair, to: &Target) -> (TsubasaUdp, TsubasaUdp) {
 
 #[tokio::test]
 async fn udp_streams_carry_datagrams() {
+    let _shared = MACHINE.read().await;
     let p = pair(FAST).await;
     let v6 = Target::from("[2001:db8::1]:53".parse::<SocketAddr>().unwrap());
     let (a, sa) = open_udp(&p, &Target::domain("example.com", 443).unwrap()).await;
@@ -312,6 +324,7 @@ async fn udp_streams_carry_datagrams() {
 /// DNS 查询就是这样：刚打开就发，只发一个。
 #[tokio::test]
 async fn datagram_sent_right_after_open_arrives() {
+    let _shared = MACHINE.read().await;
     let p = pair(FAST).await;
     for i in 0..50u8 {
         let c = p.client.open_udp(&Target::domain("dns.example", 53).unwrap()).await.unwrap();
@@ -324,6 +337,7 @@ async fn datagram_sent_right_after_open_arrives() {
 /// 不处理 UDP 的服务端（老版本也一样）把 `udp:` 流关掉，客户端要立刻知道，而不是一直没有回音。
 #[tokio::test]
 async fn refused_udp_stream_ends_at_once() {
+    let _shared = MACHINE.read().await;
     let p = pair(FAST).await;
     let (c, s) = open_udp(&p, &Target::domain("example.com", 53).unwrap()).await;
     c.send(b"query").unwrap();
@@ -334,6 +348,7 @@ async fn refused_udp_stream_ends_at_once() {
 /// 只有 UDP 时，发送量也要跟得上线路、又不把它塞满。
 #[tokio::test]
 async fn udp_alone_fills_the_line() {
+    let _alone = MACHINE.write().await;
     // 20 Mbps、60 ms 往返；应用以约 16 Mbps 发
     let p = pair(Line { delay: Duration::from_millis(30), loss: 0.01, rate: 2.5e6 }).await;
     let (c, s) = open_udp(&p, &Target::domain("example.com", 443).unwrap()).await;
@@ -360,6 +375,7 @@ async fn udp_alone_fills_the_line() {
 
 #[tokio::test]
 async fn udp_is_not_held_up_by_loss_or_by_a_busy_stream() {
+    let _alone = MACHINE.write().await;
     // 单向 30 ms、3% 丢包；同一会话里有一条流在全速下载
     let mut p = pair(Line { delay: Duration::from_millis(30), loss: 0.03, rate: 2.5e6 }).await;
     let (mut c, mut s) = p.open().await;
@@ -410,4 +426,151 @@ async fn udp_is_not_held_up_by_loss_or_by_a_busy_stream() {
     assert!(n >= 170, "只收到 {n}/200");
     assert!(p95 < 300, "95% 往返 {p95} ms");
     assert!(mbps > 3.0, "下载只有 {mbps:.1} Mbps");
+}
+
+/// 传到一半换掉客户端的套接字（设备换了网络就是这样）：服务端跟过去，内容不错不丢。
+#[tokio::test]
+async fn changing_sockets_midway_keeps_the_stream() {
+    let _shared = MACHINE.read().await;
+    let mut cfg = TsubasaConfig::from_psk([7; 32]);
+    cfg.calibrate = false;
+    cfg.paths = 2;
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let listener = TsubasaServer::bind(vec![addr], cfg.clone()).await.unwrap();
+    let client = TsubasaMux::from_client(Arc::new(TsubasaClient::connect(addr, cfg).await.unwrap()));
+    let (_server, mut accept) = TsubasaMux::from_server(listener.accept().await.unwrap());
+    let mut c = client.open_stream(&Target::domain("example.com", 443).unwrap()).await.unwrap();
+    let (_, mut s) = timeout(T, accept.recv()).await.unwrap().unwrap();
+    let change = async {
+        for _ in 0..5 {
+            sleep(Duration::from_millis(60)).await;
+            client.rebind().await.unwrap();
+        }
+    };
+    let total = 24 << 20;
+    timeout(T, async { tokio::join!(send_all(&mut s, total), check_all(&mut c, total), change) }).await.unwrap();
+}
+
+/// 包是什么样子由客户端决定，同一个端口上几种都能连，互不影响。
+#[tokio::test]
+async fn server_takes_every_look() {
+    let _shared = MACHINE.read().await;
+    let mut cfg = TsubasaConfig::from_psk([7; 32]);
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let listener = TsubasaServer::bind(vec![addr], cfg.clone()).await.unwrap();
+    let mut kept = Vec::new();
+    for (obfs, look) in [(false, false), (true, false), (false, true), (false, false), (false, true), (true, false)] {
+        cfg.obfs = obfs;
+        cfg.look = look.then(|| "www.example.com".into());
+        let client = TsubasaMux::from_client(Arc::new(TsubasaClient::connect(addr, cfg.clone()).await.unwrap()));
+        let (server, mut accept) = TsubasaMux::from_server(listener.accept().await.unwrap());
+        let mut c = client.open_stream(&Target::domain("example.com", 443).unwrap()).await.unwrap();
+        let (_, mut s) = timeout(T, accept.recv()).await.unwrap().unwrap();
+        timeout(T, async { tokio::join!(send_all(&mut s, 128 << 10), check_all(&mut c, 128 << 10)) }).await.unwrap();
+        timeout(T, async { tokio::join!(send_all(&mut c, 128 << 10), check_all(&mut s, 128 << 10)) }).await.unwrap();
+        kept.push((client, server, accept));
+    }
+}
+
+/// 装成浏览器的客户端走多条路径、中途换套接字也照常；只有用户密钥、没有入站密钥的也认得。
+#[tokio::test]
+async fn quic_look_with_paths_users_and_rebind() {
+    let _shared = MACHINE.read().await;
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let listener = TsubasaServer::bind_multi(vec![addr], TsubasaConfig::from_psk([7; 32]), vec![(5, [5; 32]), (6, [6; 32])]).await.unwrap();
+    for inbound_psk in [None, Some([7; 32])] {
+        let mut cfg = TsubasaConfig::from_psk([6; 32]);
+        cfg.inbound_psk = inbound_psk;
+        cfg.look = Some("www.example.com".into());
+        cfg.paths = 3;
+        let client = TsubasaMux::from_client(Arc::new(TsubasaClient::connect(addr, cfg).await.unwrap()));
+        let session = listener.accept().await.unwrap();
+        assert_eq!(session.user_id(), 6);
+        let (_server, mut accept) = TsubasaMux::from_server(session);
+        let mut c = client.open_stream(&Target::domain("example.com", 443).unwrap()).await.unwrap();
+        let (_, mut s) = timeout(T, accept.recv()).await.unwrap().unwrap();
+        let change = async {
+            for _ in 0..3 {
+                sleep(Duration::from_millis(60)).await;
+                client.rebind().await.unwrap();
+            }
+        };
+        timeout(T, async { tokio::join!(send_all(&mut s, 8 << 20), check_all(&mut c, 8 << 20), change) }).await.unwrap();
+    }
+}
+
+/// 不是自己人的 QUIC 来客，包括拿录下的握手来重放的，都原样交给真网站，回话原样送回。
+#[tokio::test]
+async fn strangers_are_shown_the_real_site() {
+    let _shared = MACHINE.read().await;
+    // 充当网站：在前面加一个字节发回去
+    let site = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let site_addr = site.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut b = [0; 2048];
+        while let Ok((n, from)) = site.recv_from(&mut b).await {
+            let mut back = vec![0x55];
+            back.extend(&b[..n]);
+            site.send_to(&back, from).await.unwrap();
+        }
+    });
+    let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let mut cfg = TsubasaConfig::from_psk([7; 32]);
+    cfg.site = Some(site_addr.to_string());
+    let listener = TsubasaServer::bind(vec![addr], cfg.clone()).await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+
+    // 客户端先连到录音的地方，录下它的第一轮包
+    let front_addr = front.local_addr().unwrap();
+    cfg.look = Some("www.example.com".into());
+    let c = cfg.clone();
+    let lost = tokio::spawn(async move { TsubasaClient::connect(front_addr, c).await });
+    let mut flight = Vec::new();
+    let mut b = [0; 4096];
+    for _ in 0..2 {
+        let (n, _) = timeout(T, front.recv_from(&mut b)).await.unwrap().unwrap();
+        flight.push(b[..n].to_vec());
+    }
+    lost.abort();
+    let visit = |sent: Vec<Vec<u8>>| async move {
+        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut got, mut b) = (Vec::new(), [0; 4096]);
+        for d in &sent {
+            s.send_to(d, addr).await.unwrap();
+        }
+        while let Ok(Ok((n, _))) = timeout(Duration::from_millis(400), s.recv_from(&mut b)).await {
+            got.push(b[..n].to_vec());
+        }
+        got
+    };
+    let echoed = |sent: &[Vec<u8>]| sent.iter().map(|d| [&[0x55][..], d].concat()).collect::<Vec<_>>();
+
+    // 第一次来是自己人：服务端自己答
+    let first = visit(flight.clone()).await;
+    assert!(first.len() >= 4 && first.iter().all(|d| d[0] & 0x80 != 0), "{}", first.len());
+    // 同样的包换个地方再来：看到的是网站
+    assert_eq!(visit(flight.clone()).await, echoed(&flight));
+    // 只来一半、版本不对、内容坏了，也都是网站答；短包头跟在后面也转
+    let half = vec![flight[1].clone()];
+    assert_eq!(visit(half.clone()).await, echoed(&half));
+    let mut odd = flight.clone();
+    odd[0][4] = 9;
+    odd[1][600] ^= 1;
+    odd.push(vec![0x41; 80]);
+    assert_eq!(visit(odd.clone()).await, echoed(&odd));
+    // 不像 QUIC 的没人理
+    assert!(visit(vec![vec![0x41; 80], vec![0; 200]]).await.is_empty());
+
+    // 真的客户端照样连得上
+    let _client = TsubasaClient::connect(addr, cfg).await.unwrap();
+    timeout(T, listener.accept()).await.unwrap().unwrap();
 }

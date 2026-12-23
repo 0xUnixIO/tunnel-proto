@@ -63,17 +63,7 @@ pub fn build_handshake_init(psk: &[u8; 32], capabilities: u64) -> (PendingHandsh
     let pt_len = (total_len - 64).max(64);
     let mut pt = vec![0u8; pt_len];
     pt[..8].copy_from_slice(&unix_now_secs().to_be_bytes());
-    let mut pos = 8;
-    // versions field
-    pt[pos] = FIELD_VERSIONS;
-    pt[pos + 1] = 2;
-    pt[pos + 2] = PROTOCOL_VERSION;
-    pt[pos + 3] = PROTOCOL_VERSION;
-    pos += 4;
-    // capabilities field
-    pt[pos] = FIELD_CAPABILITIES;
-    pt[pos + 1] = 8;
-    pt[pos + 2..pos + 10].copy_from_slice(&capabilities.to_le_bytes());
+    put_fields(&mut pt[8..], &[PROTOCOL_VERSION, PROTOCOL_VERSION], capabilities);
 
     let mut info = Vec::with_capacity(22 + 32);
     info.extend_from_slice(b"tsubasa-handshake-v1|");
@@ -89,6 +79,15 @@ pub fn build_handshake_init(psk: &[u8; 32], capabilities: u64) -> (PendingHandsh
 
     let pending = PendingHandshake { eph_c_sk, eph_c_pk, min_ver: PROTOCOL_VERSION, max_ver: PROTOCOL_VERSION, capabilities };
     (pending, pkt)
+}
+
+/// 版本和能力两个字段，写在 `out` 开头。
+pub(super) fn put_fields(out: &mut [u8], versions: &[u8], capabilities: u64) {
+    let n = 2 + versions.len();
+    out[..2].copy_from_slice(&[FIELD_VERSIONS, versions.len() as u8]);
+    out[2..n].copy_from_slice(versions);
+    out[n..n + 2].copy_from_slice(&[FIELD_CAPABILITIES, 8]);
+    out[n + 2..n + 10].copy_from_slice(&capabilities.to_le_bytes());
 }
 
 /// 计算用户 PSK 的 8 字节匿名提示标签（仅与 `eph_c_pk || nonce` 混掩后才可出现在线）。
@@ -208,14 +207,7 @@ fn encode_response_pkt(
     let mut pt = vec![0u8; pt_len];
     pt[..8].copy_from_slice(&unix_now_secs().to_be_bytes());
     pt[8..12].copy_from_slice(&session_id.to_be_bytes());
-    let mut pos = 12;
-    pt[pos] = FIELD_VERSIONS;
-    pt[pos + 1] = versions.len() as u8;
-    pt[pos + 2..pos + 2 + versions.len()].copy_from_slice(versions);
-    pos += 2 + versions.len();
-    pt[pos] = FIELD_CAPABILITIES;
-    pt[pos + 1] = 8;
-    pt[pos + 2..pos + 10].copy_from_slice(&capabilities.to_le_bytes());
+    put_fields(&mut pt[12..], versions, capabilities);
 
     let mut info = Vec::with_capacity(21 + 64);
     info.extend_from_slice(b"tsubasa-handshake-v1|");
@@ -263,7 +255,7 @@ pub fn parse_handshake_response(psk: &[u8; 32], pending: &PendingHandshake, pkt:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn derive_session_keys(
+pub(super) fn derive_session_keys(
     psk: &[u8; 32],
     own_sk: &StaticSecret,
     peer_pk: &[u8; 32],
@@ -304,7 +296,7 @@ fn derive_session_keys(
     SessionKeys { session_id, version, capabilities, key_c2s, key_s2c, chain }
 }
 
-fn parse_init_fields(mut data: &[u8]) -> (u8, u8, u64) {
+pub(super) fn parse_init_fields(mut data: &[u8]) -> (u8, u8, u64) {
     let mut min_ver = PROTOCOL_VERSION;
     let mut max_ver = PROTOCOL_VERSION;
     let mut caps = 0u64;
@@ -333,7 +325,7 @@ fn parse_init_fields(mut data: &[u8]) -> (u8, u8, u64) {
     (min_ver, max_ver, caps)
 }
 
-fn parse_response_fields(mut data: &[u8]) -> Option<(u8, u64)> {
+pub(super) fn parse_response_fields(mut data: &[u8]) -> Option<(u8, u64)> {
     let mut ver = None;
     let mut caps = 0u64;
     while data.len() >= 2 {

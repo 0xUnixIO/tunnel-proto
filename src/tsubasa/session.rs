@@ -2,18 +2,21 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use rand::RngExt;
+use rand::seq::IndexedRandom;
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::AbortHandle;
 
 use super::calib::Calibrator;
-use super::crypto::{CAP_PQ, CachedAeadKey, HandshakeReplayCache, PACKET_OVERHEAD, derive_psk, unix_now_secs, unpack_counter};
+use super::crypto::{CAP_PQ, CAP_STRIPES, CachedAeadKey, HandshakeReplayCache, PACKET_OVERHEAD, derive_psk, unix_now_secs, unpack_counter};
 use super::fec::{FecDecoder, FecEncoder, adaptive_repairs};
 use super::frame::{FECCFG_FLAG_HARQ, FragReassembler, Frame, KeepaliveKind};
 use super::handshake::{
@@ -21,10 +24,14 @@ use super::handshake::{
     build_handshake_response, derive_pq_keys, mlkem_decapsulate, mlkem_encapsulate, mlkem_keygen, parse_handshake_init, parse_handshake_response,
     unmask_eih_tag, user_hint_tag,
 };
+use super::net::{Socket, Sockets};
 use super::obfs::{OBFS_OVERHEAD, Obfuscator, PrefixStyle};
-use super::paths::{MAX_PATHS, PathTable};
+use super::paths::{MAX_PATHS, PathTable, clearly_better};
+use super::quic::{Cid, Hello, HybridKeys, Opening, Short, short_cid};
+use super::rate::{Path, Report};
 use super::reorder::{DEFAULT_REORDER_HOLD, ReorderBuffer};
 use super::shaping::{ShapeConfig, ShapingPolicy};
+use super::site::{Budget, Door, Site, TICK, Visit};
 
 /// Tsubasa 会话配置。
 #[derive(Clone, Debug)]
@@ -38,13 +45,21 @@ pub struct TsubasaConfig {
     /// 每批数据允许的残余丢包概率。剩下的由 HARQ 和可靠流层重传，定得过低只会白占带宽。
     pub fec_target: f64,
     pub reorder: bool,
+    /// 客户端发的包看不出固定的头。服务端两种都认，不看这一项。
     pub obfs: bool,
     pub prefix_style: PrefixStyle,
+    /// 客户端装成浏览器在用 QUIC 访问这个网站（域名）。填了就不看 `obfs`。服务端不看这一项，两种都认。
+    pub look: Option<String>,
+    /// 服务端把认不出的 QUIC 来客转给这个支持 HTTP/3 的真网站（`域名:端口`），应与客户端的 `look` 是同一个。
+    /// 不填就不理会他们。
+    pub site: Option<String>,
     pub pq: bool,
     pub calibrate: bool,
     pub shaping_policy: ShapingPolicy,
     pub initial_shape: ShapeConfig,
     pub paths: usize,
+    /// 流的数据按条带发，丢了补冗余而不是重传。对端是老版本时自动不用。
+    pub stripes: bool,
 }
 
 impl TsubasaConfig {
@@ -64,37 +79,34 @@ impl TsubasaConfig {
             reorder: true,
             obfs: false,
             prefix_style: PrefixStyle::TlsRecord,
+            look: None,
+            site: None,
             pq: true,
             calibrate: true,
             shaping_policy: ShapingPolicy::Auto,
             initial_shape: ShapeConfig::default(),
             paths: 1,
+            stripes: true,
         }
     }
 }
 
-/// 套接字缓冲想要的大小。系统默认约 200 KB，只够存两百来个包，一次突发就会丢；
-/// 实际能给多少受系统上限（Linux 的 `net.core.rmem_max`）限制。
-const SOCKET_BUFFER: usize = 4 << 20;
+/// 探测结论告诉对端这么多次，免得丢了。
+const TELL_SHAPE: u8 = 8;
 
-fn grow_buffers(s: &UdpSocket) {
-    let s = socket2::SockRef::from(s);
-    let _ = s.set_recv_buffer_size(SOCKET_BUFFER);
-    let _ = s.set_send_buffer_size(SOCKET_BUFFER);
-}
+/// 一阵数据的末尾允许的残余丢包概率。
+const TAIL_TARGET: f64 = 0.001;
 
-/// 依次发出，返回第一个之外的字节数。
-async fn send_packets(sockets: &[UdpSocket], packets: Vec<OutgoingPacket>) -> io::Result<usize> {
-    let mut extra = 0;
-    for (i, (sidx, peer, pkt)) in packets.into_iter().enumerate() {
+/// 收到这么多个包就向对端报告一次；不到的由定时器报告（10 ms）。
+const REPORT_EVERY: u32 = 8;
+
+async fn send_packets(sockets: &Sockets, packets: Vec<OutgoingPacket>) -> io::Result<()> {
+    for (sidx, peer, pkt) in packets {
         if let Some(addr) = peer {
-            sockets[sidx % sockets.len()].send_to(&pkt, addr).await?;
-        }
-        if i > 0 {
-            extra += pkt.len();
+            sockets.send(sidx, &pkt, addr).await?;
         }
     }
-    Ok(extra)
+    Ok(())
 }
 
 /// 单个待发送的网络包：`(local_socket_idx, peer_addr, wire_bytes)`。
@@ -147,12 +159,51 @@ impl PqExchangeState {
     }
 }
 
+/// 包在线路上的样子。
+#[derive(Clone)]
+enum Wire {
+    Plain,
+    Obfs(Obfuscator),
+    Quic(Short),
+}
+
+impl Wire {
+    fn obfs(cfg: &TsubasaConfig) -> Self {
+        if cfg.obfs { Self::Obfs(Obfuscator::new(&cfg.inbound_psk.unwrap_or(cfg.psk), cfg.prefix_style)) } else { Self::Plain }
+    }
+
+    fn overhead(&self) -> usize {
+        match self {
+            Self::Plain => 0,
+            Self::Obfs(_) => OBFS_OVERHEAD,
+            Self::Quic(q) => q.overhead(),
+        }
+    }
+
+    fn wrap(&self, pkt: Vec<u8>) -> Vec<u8> {
+        match self {
+            Self::Plain => pkt,
+            Self::Obfs(o) => o.wrap(&pkt),
+            Self::Quic(q) => q.wrap(&pkt),
+        }
+    }
+
+    fn open<'a>(&self, d: &'a mut [u8]) -> Option<&'a mut [u8]> {
+        match self {
+            Self::Plain => Some(d),
+            Self::Obfs(o) => o.unwrap_in_place(d),
+            Self::Quic(q) => q.open(d),
+        }
+    }
+}
+
 /// 协议会话核心状态机（客户端与服务端共用）。
 struct SessionCore {
     is_client: bool,
     session_id: u32,
+    stripes: bool,
     cfg: TsubasaConfig,
-    obfs: Option<Obfuscator>,
+    wire: Wire,
     /// 预展开密钥：[0] = 握手初始密钥，[1] = PQ 升级后密钥
     tx_aead: [Option<CachedAeadKey>; 2],
     rx_aead: [Option<CachedAeadKey>; 2],
@@ -165,12 +216,24 @@ struct SessionCore {
     reasm: FragReassembler,
     reorder: ReorderBuffer,
     calibrator: Option<Calibrator>,
+    /// 探测结论还要告诉对端几次。
+    tell_shape: u8,
     tx_seq: u32,
     next_msg_id: u16,
     peer_repairs: usize,
     peer_harq: bool,
-    /// 线路正在排队：此时丢包是塞出来的，加冗余只会更塞。
-    congested: bool,
+    /// 发数据的那条路径的账，以及是哪条路径。
+    account: Arc<Path>,
+    main_path: u8,
+    switched_at: Option<Instant>,
+    /// 客户端：哪些路径断了，要换套接字。
+    dead: Vec<u8>,
+    /// 正在封的包是数据（含冗余），不是确认、保活之类。
+    sending_data: bool,
+    /// 还没补冗余的这一批里有没有数据。
+    batch_has_data: bool,
+    /// 上次告诉对端的冗余要求，和告诉的时刻。
+    told_fec: Option<(u16, Instant)>,
     last_fec_flush: Instant,
     last_periodic: Instant,
     last_rx: Instant,
@@ -178,10 +241,9 @@ struct SessionCore {
 }
 
 impl SessionCore {
-    fn new(is_client: bool, keys: SessionKeys, initial_peer: SocketAddr, cfg: TsubasaConfig) -> Self {
+    fn new(is_client: bool, keys: SessionKeys, initial_peer: SocketAddr, cfg: TsubasaConfig, wire: Wire) -> Self {
         let mut shape = cfg.initial_shape;
-        shape.outer_overhead = if cfg.obfs { OBFS_OVERHEAD as u16 } else { 0 };
-        let obfs = cfg.obfs.then(|| Obfuscator::new(&cfg.psk, cfg.prefix_style));
+        shape.outer_overhead = wire.overhead() as u16;
 
         let (tx0, rx0) = if is_client { (keys.key_c2s, keys.key_s2c) } else { (keys.key_s2c, keys.key_c2s) };
         let pq = keys.chain.map(|chain| if is_client { PqExchangeState::new_client(chain) } else { PqExchangeState::new_server(chain) });
@@ -191,7 +253,8 @@ impl SessionCore {
         Self {
             is_client,
             session_id: keys.session_id,
-            obfs,
+            stripes: keys.capabilities & CAP_STRIPES != 0,
+            wire,
             tx_aead: [Some(CachedAeadKey::new(&tx0)), None],
             rx_aead: [Some(CachedAeadKey::new(&rx0)), None],
             tx_phase: 0,
@@ -203,11 +266,18 @@ impl SessionCore {
             reasm: FragReassembler::new(Duration::from_secs(2)),
             reorder: ReorderBuffer::new(cfg.reorder, DEFAULT_REORDER_HOLD),
             calibrator,
+            tell_shape: 0,
             tx_seq: 0,
             next_msg_id: 1,
             peer_repairs: cfg.fec_min,
             peer_harq: cfg.harq,
-            congested: false,
+            account: Path::new(),
+            main_path: 0,
+            switched_at: None,
+            dead: Vec::new(),
+            sending_data: false,
+            batch_has_data: false,
+            told_fec: None,
             last_fec_flush: Instant::now(),
             last_periodic: Instant::now(),
             last_rx: Instant::now(),
@@ -216,12 +286,25 @@ impl SessionCore {
         }
     }
 
+    /// 握手时已经换好了后量子密钥：直接用，不再走分片交换。
+    fn with_hybrid(mut self, (c2s, s2c): HybridKeys) -> Self {
+        let (tx, rx) = if self.is_client { (c2s, s2c) } else { (s2c, c2s) };
+        self.tx_aead = [None, Some(CachedAeadKey::new(&tx))];
+        self.rx_aead = [None, Some(CachedAeadKey::new(&rx))];
+        self.tx_phase = 1;
+        self.pq = None;
+        self
+    }
+
     fn is_pq_ready(&self) -> bool {
         self.pq.as_ref().is_none_or(|p| p.completed)
     }
 
     /// 封包单个帧为可发送的线缆字节（含整形填充、AEAD 与可选混淆）。
     fn seal_frame(&mut self, path_id: u8, frame: &Frame) -> OutgoingPacket {
+        if !matches!(frame, Frame::Ack { .. } | Frame::FecCfg { .. }) {
+            self.paths.paths[path_id as usize].on_ask(Instant::now());
+        }
         let mut pt = frame.encode();
         if !matches!(frame, Frame::Probe { .. } | Frame::Kem { .. }) {
             let target_pt = self.shape.target_plaintext_len(pt.len());
@@ -240,10 +323,10 @@ impl SessionCore {
         let peer = p.peer_addr;
         let aead = self.tx_aead[phase as usize].as_ref().expect("active tx key");
         let pkt = aead.seal_packet(self.session_id, counter, pt);
-        let wire = match &self.obfs {
-            Some(o) => o.wrap(&pkt),
-            None => pkt,
-        };
+        let wire = self.wire.wrap(pkt);
+        if path_id == self.main_path {
+            self.account.lock().on_send(wire.len(), !self.sending_data, Instant::now());
+        }
         (sidx, peer, wire)
     }
 
@@ -322,7 +405,8 @@ impl SessionCore {
     }
 
     /// 发送一个应用层数据报，返回需要立即发出的网络包列表。
-    fn send_datagram(&mut self, data: &[u8]) -> Vec<OutgoingPacket> {
+    /// `is_data` 为假表示它是流层的确认之类，不占发送窗口。
+    fn send_datagram(&mut self, data: &[u8], is_data: bool) -> Vec<OutgoingPacket> {
         if !self.is_pq_ready() {
             // PQ 未完成前不发送业务帧（PROTOCOL.md 第 6 节）
             return Vec::new();
@@ -330,8 +414,11 @@ impl SessionCore {
         let seq = self.tx_seq;
         self.tx_seq = self.tx_seq.wrapping_add(1);
         let frames = self.shape.packetize_datagram(seq, &mut self.next_msg_id, data, self.cfg.shaping_policy);
-        let path_id = self.paths.best_path_id();
+        let path_id = self.main_path;
         let mut out = Vec::new();
+        self.sending_data = is_data;
+        self.batch_has_data |= is_data;
+        self.paths.busy_at = Some(Instant::now());
 
         for inner in frames {
             if self.cfg.fec {
@@ -347,7 +434,72 @@ impl SessionCore {
                 out.push(self.seal_frame(path_id, &inner));
             }
         }
+        self.sending_data = false;
         out
+    }
+
+    /// 看各条路径通不通，该探的探一下；数据走的那条断了，或别的明显更好，就换过去。
+    fn check_paths(&mut self) -> Vec<OutgoingPacket> {
+        let now = Instant::now();
+        let busy = self.paths.busy(now);
+        let mut out = Vec::new();
+        for id in 0..MAX_PATHS as u8 {
+            let p = &mut self.paths.paths[id as usize];
+            let was = p.active;
+            if p.check(now, busy && id != self.main_path) && (p.active || self.is_client) {
+                out.push(self.seal_frame(id, &Frame::Keepalive(KeepaliveKind::Empty)));
+            }
+            if was && !self.paths.paths[id as usize].active && self.is_client {
+                self.dead.push(id);
+            }
+        }
+        let main = &self.paths.paths[self.main_path as usize];
+        if let Some(best) = self.paths.best_other(self.main_path) {
+            let better = || {
+                let old = self.account.lock().quality().or_else(|| main.quality());
+                let settled = self.switched_at.is_none_or(|t| now - t > Duration::from_secs(5));
+                settled && best.quality().zip(old).is_some_and(|(new, old)| clearly_better(new, old))
+            };
+            if !main.active || better() {
+                self.main_path = best.id;
+                self.switched_at = Some(now);
+                self.restart_account();
+            }
+        }
+        out
+    }
+
+    /// 数据换了线路走：重新开始测速，在途的由流层重传。
+    fn restart_account(&mut self) {
+        let p = &self.paths.paths[self.main_path as usize];
+        self.account.restart(p.tx_seq[0] + p.tx_seq[1], p.last_ack_peer_packets, p.last_ack_peer_bytes);
+    }
+
+    /// 客户端给一条路径换了套接字。马上发一个包，让对端知道新地址。
+    fn moved(&mut self, id: u8) -> OutgoingPacket {
+        self.paths.paths[id as usize].forget();
+        if id == self.main_path {
+            self.restart_account();
+        }
+        self.seal_frame(id, &Frame::Keepalive(KeepaliveKind::Empty))
+    }
+
+    /// 某条路径的收包报告。
+    fn report(&mut self, id: u8) -> Option<OutgoingPacket> {
+        let epoch = self.paths.epoch;
+        let p = &mut self.paths.paths[id as usize];
+        let at = p.rx_highest_at?;
+        p.ack_needed = false;
+        p.unreported = 0;
+        let frame = Frame::Ack {
+            path: id,
+            counter: p.rx_highest_counter,
+            packets: p.rx_packets,
+            bytes: p.rx_bytes,
+            received_at: at.duration_since(epoch).as_micros() as u64,
+            held: at.elapsed().as_micros().min(u32::MAX as u128) as u32,
+        };
+        Some(self.seal_frame(id, &frame))
     }
 
     fn flush_fec_inner(&mut self, path_id: u8) -> Vec<OutgoingPacket> {
@@ -355,27 +507,36 @@ impl SessionCore {
         if k == 0 {
             return Vec::new();
         }
-        // 按自己发送方向的丢包率和这一批的实际大小定冗余；还没有报告时按对端要求的
-        let num_repairs = match self.paths.tx_loss() {
-            _ if self.congested => self.cfg.fec_min,
-            Some(loss) => adaptive_repairs(loss, k, self.cfg.fec_min, self.cfg.fec_target),
-            None => self.peer_repairs.min(k).max(self.cfg.fec_min),
+        // 按自己发送方向的丢包率和这一批的实际大小定冗余；还没有报告时按对端要求的。
+        // 没攒满就发，说明后面暂时没有数据：丢了要等超时才补，而多发几个包不占谁的地方，所以补到基本不会缺
+        let (tail, target) = if k < self.cfg.fec_gen { (true, self.cfg.fec_target.min(TAIL_TARGET)) } else { (false, self.cfg.fec_target) };
+        let mut num_repairs = match self.paths.paths[self.main_path as usize].measured_tx_loss() {
+            Some(loss) => adaptive_repairs(loss, k, self.cfg.fec_min, target),
+            // 刚建连，还不知道线路丢不丢
+            None => self.peer_repairs.min(k).max(self.cfg.fec_min).max(tail as usize),
         };
+        if !self.batch_has_data {
+            // 只有确认：丢了下一个会补上
+            num_repairs = self.cfg.fec_min;
+        }
         let Some((gen_id, k_u16, e_u16, repairs)) = self.fec_enc.flush(num_repairs) else {
             return Vec::new();
         };
         self.last_fec_flush = Instant::now();
-        repairs
+        let was = std::mem::replace(&mut self.sending_data, std::mem::take(&mut self.batch_has_data));
+        let out = repairs
             .into_iter()
             .map(|(seed, coded)| {
                 let f = Frame::FecRepair { generation: gen_id, k: k_u16, e: e_u16, seed, coded };
                 self.seal_frame(path_id, &f)
             })
-            .collect()
+            .collect();
+        self.sending_data = was;
+        out
     }
 
     /// 处理一个已解混淆的数据包（原地解密），返回 `(递交上层的数据报, 需要回复的网络包)`。
-    fn handle_packet(&mut self, raw_pkt: &mut [u8], from_addr: SocketAddr) -> (Vec<Vec<u8>>, Vec<OutgoingPacket>) {
+    fn handle_packet(&mut self, raw_pkt: &mut [u8], from_addr: SocketAddr, socket: usize) -> (Vec<Vec<u8>>, Vec<OutgoingPacket>) {
         let pkt_len = raw_pkt.len();
         // 先尝试对应 phase 密钥解密（AEAD 校验在 ReplayWindow 之前！）
         if pkt_len < PACKET_OVERHEAD {
@@ -395,9 +556,16 @@ impl SessionCore {
         let Some(frame) = Frame::decode(pt) else {
             return (Vec::new(), Vec::new());
         };
-        let is_ack_only = matches!(frame, Frame::Ack { .. });
-        if !self.paths.paths[path_id as usize].accept_rx(counter, pkt_len, from_addr, is_ack_only) {
+        // 这些都是对报告的回应，再为它们报告就会没完没了
+        let is_ack_only = matches!(frame, Frame::Ack { .. } | Frame::FecCfg { .. });
+        let Some(moved) = self.paths.paths[path_id as usize].accept_rx(counter, pkt_len, from_addr, socket, is_ack_only) else {
             return (Vec::new(), Vec::new());
+        };
+        if moved && path_id == self.main_path && !self.is_client {
+            self.restart_account();
+        }
+        if matches!(frame, Frame::Data { .. } | Frame::Frag { .. } | Frame::FecData { .. }) {
+            self.paths.busy_at = Some(Instant::now());
         }
         self.last_rx = Instant::now();
 
@@ -478,16 +646,7 @@ impl SessionCore {
             }
             Frame::Probe { round, size } => {
                 if let Some(cal) = &mut self.calibrator {
-                    let (next_req, done) = cal.on_probe(round, size);
-                    if let Some((r, probes)) = next_req {
-                        replies.push(self.seal_frame(0, &Frame::ProbeReq { round: r, probes }));
-                    }
-                    if let Some(res) = done {
-                        self.shape.low = res.low;
-                        self.shape.high = res.high;
-                        self.shape.largest = res.largest;
-                        replies.push(self.seal_frame(0, &Frame::ShapeCfg { low: res.low, high: res.high, largest: res.largest }));
-                    }
+                    cal.on_probe(round, size);
                 }
             }
             Frame::ShapeCfg { low, high, largest } => {
@@ -497,16 +656,27 @@ impl SessionCore {
                     self.shape.largest = largest;
                 }
             }
-            Frame::Ack { path, counter, packets, bytes: _, received_at: _, held } => {
+            Frame::Ack { path, counter, packets, bytes, received_at, held } => {
                 if (path as usize) < MAX_PATHS {
-                    self.paths.paths[path as usize].on_ack(counter, packets, held);
+                    let p = &mut self.paths.paths[path as usize];
+                    p.on_ack(counter, packets, held);
+                    p.last_ack_peer_bytes = p.last_ack_peer_bytes.max(bytes);
+                    if path == self.main_path {
+                        let highest = p.sent_index(counter);
+                        let r = Report { highest, packets, bytes, at: received_at, held: Duration::from_micros(held as u64) };
+                        self.account.lock().on_report(r, Instant::now());
+                        self.account.heard.notify_one();
+                    }
                     if self.cfg.fec {
-                        // 对端往这边发的丢包率，决定要对端加多少冗余
+                        // 对端往这边发的丢包率，决定要对端加多少冗余；没变就不必反复说，隔一阵说一次防丢
                         let loss = self.paths.rx_loss();
-                        let req_repairs = adaptive_repairs(loss, self.cfg.fec_gen, self.cfg.fec_min, self.cfg.fec_target);
-                        let loss_u16 = (loss.clamp(0.0, 1.0) * 65535.0) as u16;
-                        let flags = if self.cfg.harq { FECCFG_FLAG_HARQ } else { 0 };
-                        replies.push(self.seal_frame(path_id, &Frame::FecCfg { repairs: req_repairs as u16, loss: loss_u16, flags }));
+                        let repairs = adaptive_repairs(loss, self.cfg.fec_gen, self.cfg.fec_min, self.cfg.fec_target) as u16;
+                        if self.told_fec.is_none_or(|(r, at)| at.elapsed() >= Duration::from_millis(if r == repairs { 1000 } else { 100 })) {
+                            self.told_fec = Some((repairs, Instant::now()));
+                            let loss = (loss.clamp(0.0, 1.0) * 65535.0) as u16;
+                            let flags = if self.cfg.harq { FECCFG_FLAG_HARQ } else { 0 };
+                            replies.push(self.seal_frame(path_id, &Frame::FecCfg { repairs, loss, flags }));
+                        }
                     }
                 }
             }
@@ -521,6 +691,11 @@ impl SessionCore {
                 }
             }
             Frame::Keepalive(_) | Frame::Status { .. } | Frame::Unknown(_) => {}
+        }
+
+        // 对端按报告定发送速度，收得快时不等定时器
+        if self.paths.paths[path_id as usize].unreported >= REPORT_EVERY {
+            replies.extend(self.report(path_id));
         }
 
         // 若刚刚收到对端 phase 1 的第一个包，服务端完成 PQ 切换
@@ -622,8 +797,7 @@ impl SessionCore {
 
         // 2. FEC 定时刷新（15ms）
         if self.cfg.fec && self.fec_enc.pending_count() > 0 && self.last_fec_flush.elapsed() >= Duration::from_millis(15) {
-            let best = self.paths.best_path_id();
-            outgoing.extend(self.flush_fec_inner(best));
+            outgoing.extend(self.flush_fec_inner(self.main_path));
         }
 
         // 3. PQ 重传（若尚未完成且超过 350ms）
@@ -639,50 +813,49 @@ impl SessionCore {
             outgoing.push(self.seal_kem_frame(0, &Frame::Kem { kind: 5, n: 0, index: idx, seed: 0, data: Vec::new() }));
         }
 
+        // 4. 报告收到了什么
+        for id in 0..MAX_PATHS as u8 {
+            if self.paths.paths[id as usize].ack_needed {
+                outgoing.extend(self.report(id));
+            }
+        }
+
         if self.last_periodic.elapsed() < Duration::from_millis(100) {
             return (deliveries, outgoing);
         }
         self.last_periodic = Instant::now();
 
-        // 4. HARQ NACK
+        if self.is_pq_ready() {
+            outgoing.extend(self.check_paths());
+        }
+
+        // 5. HARQ NACK
         if self.cfg.fec && self.cfg.harq && self.is_pq_ready() {
             let nacks = self.fec_dec.pending_nacks(3);
             if !nacks.is_empty() {
-                let best = self.paths.best_path_id();
-                outgoing.push(self.seal_frame(best, &Frame::Nack { entries: nacks }));
+                outgoing.push(self.seal_frame(self.main_path, &Frame::Nack { entries: nacks }));
             }
-        }
-
-        // 5. 发送待回报路径的 ACK
-        let epoch = self.paths.epoch;
-        let mut acks_to_send = Vec::new();
-        for p in &mut self.paths.paths {
-            if p.ack_needed
-                && let Some(rx_at) = p.rx_last_at
-            {
-                let received_at = rx_at.duration_since(epoch).as_micros() as u64;
-                let held = rx_at.elapsed().as_micros().min(u32::MAX as u128) as u32;
-                acks_to_send.push((p.id, Frame::Ack { path: p.id, counter: p.rx_last_counter, packets: p.rx_packets, bytes: p.rx_bytes, received_at, held }));
-                p.ack_needed = false;
-            }
-        }
-        for (pid, ack_frame) in acks_to_send {
-            outgoing.push(self.seal_frame(pid, &ack_frame));
         }
 
         // 6. Calibrator 轮询
         if self.is_pq_ready()
             && let Some(cal) = &mut self.calibrator
         {
-            let (req, done) = cal.poll();
+            let wait = self.account.lock().srtt().mul_f64(1.5) + Duration::from_millis(150);
+            let (req, done) = cal.poll(wait);
             if let Some((round, probes)) = req {
-                outgoing.push(self.seal_frame(0, &Frame::ProbeReq { round, probes }));
+                outgoing.push(self.seal_frame(self.main_path, &Frame::ProbeReq { round, probes }));
             }
             if let Some(res) = done {
                 self.shape.low = res.low;
                 self.shape.high = res.high;
                 self.shape.largest = res.largest;
-                outgoing.push(self.seal_frame(0, &Frame::ShapeCfg { low: res.low, high: res.high, largest: res.largest }));
+                self.tell_shape = TELL_SHAPE;
+            }
+            if self.tell_shape > 0 {
+                self.tell_shape -= 1;
+                let ShapeConfig { low, high, largest, .. } = self.shape;
+                outgoing.push(self.seal_frame(self.main_path, &Frame::ShapeCfg { low, high, largest }));
             }
         }
 
@@ -690,73 +863,176 @@ impl SessionCore {
     }
 }
 
+fn offered(cfg: &TsubasaConfig) -> u64 {
+    (if cfg.pq { CAP_PQ } else { 0 }) | (if cfg.stripes { CAP_STRIPES } else { 0 })
+}
+
+type Make = Arc<dyn Fn() -> io::Result<Socket> + Send + Sync>;
+
+/// 客户端的套接字从哪来。
+pub(super) enum Maker {
+    Fixed(Vec<Socket>),
+    Given(Make),
+    /// 不绑网卡，跟着系统路由走。
+    Any(Make),
+}
+
+/// 给客户端的路径换套接字。服务端以路径上最新的包的来源为准，换了之后会自己跟过来。
+#[derive(Clone)]
+pub(super) struct Rebinder {
+    core: Arc<Mutex<SessionCore>>,
+    sockets: Arc<Sockets>,
+    server: SocketAddr,
+    make: Option<Make>,
+}
+
+impl Rebinder {
+    pub async fn rebind(&self) -> io::Result<()> {
+        for id in 0..self.sockets.len() {
+            self.replace(id as u8, false).await?;
+        }
+        Ok(())
+    }
+
+    /// `elsewhere`：服务端有几个端口时换一个试试，原来的端口可能被封了。
+    async fn replace(&self, id: u8, elsewhere: bool) -> io::Result<()> {
+        let make = self.make.as_ref().ok_or(io::ErrorKind::Unsupported)?;
+        self.sockets.replace(id as usize, make()?);
+        let (i, peer, wire) = {
+            let mut core = self.core.lock().await;
+            if elsewhere && let Some(&port) = core.server_ports.choose(&mut rand::rng()) {
+                core.paths.paths[id as usize].peer_addr = Some(SocketAddr::new(self.server.ip(), port));
+            }
+            core.moved(id)
+        };
+        self.sockets.send(i, &wire, peer.unwrap_or(self.server)).await?;
+        Ok(())
+    }
+
+    /// 系统现在会从哪个地址去服务端。
+    fn route(&self) -> Option<IpAddr> {
+        let any = if self.server.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let s = std::net::UdpSocket::bind(any).ok()?;
+        s.connect(self.server).ok()?;
+        Some(s.local_addr().ok()?.ip())
+    }
+
+    /// 断了的路径换套接字，连着不通就越换越慢；`follow` 时系统换了网络也全部换掉。
+    async fn watch(self, follow: bool) {
+        if self.make.is_none() {
+            return;
+        }
+        let mut route = follow.then(|| self.route()).flatten();
+        let mut next = vec![(Instant::now(), Duration::from_secs(1)); self.sockets.len()];
+        let mut dead: Vec<u8> = Vec::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tick.tick().await;
+            if follow
+                && let Some(now) = self.route()
+                && route.replace(now) != Some(now)
+            {
+                let _ = self.rebind().await;
+                continue;
+            }
+            {
+                let mut core = self.core.lock().await;
+                dead.append(&mut core.dead);
+                dead.sort_unstable();
+                dead.dedup();
+                dead.retain(|&id| !core.paths.paths[id as usize].active);
+            }
+            let now = Instant::now();
+            for id in std::mem::take(&mut dead) {
+                let (at, wait) = &mut next[id as usize];
+                if now < *at {
+                    dead.push(id);
+                    continue;
+                }
+                // 上次换过之后好了一阵的，从头算
+                *wait = if now - *at > Duration::from_secs(60) { Duration::from_secs(1) } else { (*wait * 2).min(Duration::from_secs(30)) };
+                *at = now + *wait;
+                let _ = self.replace(id, true).await;
+            }
+        }
+    }
+}
+
 /// Tsubasa 客户端会话。
 pub struct TsubasaClient {
     _tasks: tokio::task::JoinSet<()>,
+    rebinder: Rebinder,
     core: Arc<Mutex<SessionCore>>,
-    sockets: Arc<Vec<UdpSocket>>,
+    path: Arc<Path>,
+    pub(super) stripes: bool,
+    sockets: Arc<Sockets>,
     rx_app: Mutex<mpsc::Receiver<Vec<u8>>>,
 }
 
 impl TsubasaClient {
     /// 连接到 Tsubasa 服务端（支持多路径 socket）。
+    /// 设备换了网络、或线路断了会自动换套接字，会话不断。
     pub async fn connect(server_addr: SocketAddr, cfg: TsubasaConfig) -> io::Result<Self> {
-        let num_paths = cfg.paths.clamp(1, MAX_PATHS);
-        let bind_addr: SocketAddr = if server_addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
-        let mut sockets = Vec::with_capacity(num_paths);
-        for _ in 0..num_paths {
-            let s = UdpSocket::bind(bind_addr).await?;
-            grow_buffers(&s);
-            sockets.push(s);
-        }
-
-        Self::connect_with_sockets(server_addr, cfg, sockets).await
+        let any: SocketAddr = if server_addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
+        let client = Self::connect_over(server_addr, cfg, Maker::Any(Arc::new(move || Socket::bind(any)))).await?;
+        Ok(client)
     }
 
-    /// 用调用方准备好的套接字建连（比如已绑到指定网卡），数量要等于 `cfg.paths`。
+    /// 套接字由调用方的 `make` 造（比如绑到指定网卡），建连时造 `cfg.paths` 个，线路断了会再造新的来换。
+    /// 设备换了网络时调用 [`Self::rebind`]。
+    pub async fn connect_with(
+        server_addr: SocketAddr,
+        cfg: TsubasaConfig,
+        make: impl Fn() -> io::Result<UdpSocket> + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::connect_over(server_addr, cfg, Maker::Given(Arc::new(move || make().map(Socket::Udp)))).await
+    }
+
+    /// 用调用方准备好的套接字建连，数量要等于 `cfg.paths`。套接字固定，线路断了不会自己换；要能换用 [`Self::connect_with`]。
     pub async fn connect_with_sockets(server_addr: SocketAddr, cfg: TsubasaConfig, sockets: Vec<UdpSocket>) -> io::Result<Self> {
-        let num_paths = cfg.paths.clamp(1, MAX_PATHS);
-        if sockets.len() != num_paths {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "wrong socket count"));
-        }
-        let mut tasks = tokio::task::JoinSet::new();
-        let obfs = cfg.obfs.then(|| Obfuscator::new(&cfg.psk, cfg.prefix_style));
-        let caps = if cfg.pq { CAP_PQ } else { 0 };
+        Self::connect_over(server_addr, cfg, Maker::Fixed(sockets.into_iter().map(Socket::Udp).collect())).await
+    }
+
+    /// 给每条路径换一个新套接字：设备换了网络时调用，会话不断。
+    pub async fn rebind(&self) -> io::Result<()> {
+        self.rebinder.rebind().await
+    }
+
+    pub(super) fn rebinder(&self) -> Rebinder {
+        self.rebinder.clone()
+    }
+
+    async fn open_plain(socket: &Socket, server_addr: SocketAddr, cfg: TsubasaConfig) -> io::Result<SessionCore> {
+        let wire = Wire::obfs(&cfg);
+        let caps = offered(&cfg);
 
         // 握手重试（指数退避：250ms, 500ms, 1s, 2s, 4s）
         let mut wait_ms = 250u64;
         let mut keys_opt = None;
+        // 发过的每一次都留着：时延比重发间隔长时，先到的是前面某次的应答
+        let mut asked = Vec::new();
         let mut buf = vec![0u8; 2048];
 
         for _attempt in 0..5 {
-            let (pending, init_pkt) = match cfg.inbound_psk {
+            let (attempt, init_pkt) = match cfg.inbound_psk {
                 Some(ipsk) => build_handshake_init_eih(&ipsk, &cfg.psk, caps),
                 None => build_handshake_init(&cfg.psk, caps),
             };
-            let wire = match &obfs {
-                Some(o) => o.wrap(&init_pkt),
-                None => init_pkt,
-            };
-            sockets[0].send_to(&wire, server_addr).await?;
+            asked.push(attempt);
+            socket.send_to(&wire.wrap(init_pkt), server_addr).await?;
 
             let deadline = tokio::time::sleep(Duration::from_millis(wait_ms));
             tokio::pin!(deadline);
             loop {
                 tokio::select! {
                     _ = &mut deadline => break,
-                    res = sockets[0].recv_from(&mut buf) => {
+                    res = socket.recv_from(&mut buf) => {
                         let (n, from) = res?;
                         if from != server_addr {
                             continue;
                         }
-                        let raw = match &obfs {
-                            Some(o) => match o.unwrap(&buf[..n]) {
-                                Some(v) => v,
-                                None => continue,
-                            },
-                            None => buf[..n].to_vec(),
-                        };
-                        if let Some(k) = parse_handshake_response(&cfg.psk, &pending, &raw) {
+                        let Some(raw) = wire.open(&mut buf[..n]) else { continue };
+                        if let Some(k) = asked.iter().find_map(|a| parse_handshake_response(&cfg.psk, a, raw)) {
                             keys_opt = Some(k);
                             break;
                         }
@@ -770,7 +1046,51 @@ impl TsubasaClient {
         }
 
         let keys = keys_opt.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "tsubasa handshake timed out"))?;
-        let mut core_state = SessionCore::new(true, keys, server_addr, cfg);
+        Ok(SessionCore::new(true, keys, server_addr, cfg, wire))
+    }
+
+    /// 装成浏览器打开 `name`。没回音时重发的间隔也照浏览器的来。
+    async fn open_quic(socket: &Socket, server_addr: SocketAddr, cfg: TsubasaConfig, name: &str) -> io::Result<SessionCore> {
+        if name.is_empty() || name.len() > 100 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "look: not a host name"));
+        }
+        let mut opening = Opening::new(name, &cfg.psk, cfg.inbound_psk.as_ref(), offered(&cfg));
+        let mut buf = vec![0u8; 2048];
+        for wait in [300, 600, 1200, 1200, 1200, 1200] {
+            for d in opening.flight() {
+                socket.send_to(&d, server_addr).await?;
+            }
+            let until = Instant::now() + Duration::from_millis(wait);
+            while let Ok(got) = tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
+                let (n, from) = got?;
+                if from != server_addr {
+                    continue;
+                }
+                if let Some(o) = opening.on_datagram(&buf[..n]) {
+                    socket.send_to(&opening.farewell(&o.look), server_addr).await?;
+                    return Ok(SessionCore::new(true, o.keys, server_addr, cfg, Wire::Quic(o.look)).with_hybrid(o.hybrid));
+                }
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::TimedOut, "tsubasa handshake timed out"))
+    }
+
+    pub(super) async fn connect_over(server_addr: SocketAddr, cfg: TsubasaConfig, maker: Maker) -> io::Result<Self> {
+        let num_paths = cfg.paths.clamp(1, MAX_PATHS);
+        let (sockets, make, follow) = match maker {
+            Maker::Fixed(s) => (s, None, false),
+            Maker::Given(m) => ((0..num_paths).map(|_| m()).collect::<io::Result<_>>()?, Some(m), false),
+            Maker::Any(m) => ((0..num_paths).map(|_| m()).collect::<io::Result<_>>()?, Some(m), true),
+        };
+        if sockets.len() != num_paths {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "wrong socket count"));
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut core_state = match cfg.look.clone() {
+            Some(name) => Self::open_quic(&sockets[0], server_addr, cfg, &name).await?,
+            None => Self::open_plain(&sockets[0], server_addr, cfg).await?,
+        };
+        let wire = core_state.wire.clone();
         // 初始化客户端多路径
         for (pid, path) in core_state.paths.paths.iter_mut().enumerate().take(num_paths).skip(1) {
             path.peer_addr = Some(server_addr);
@@ -780,15 +1100,16 @@ impl TsubasaClient {
         let pq_flight = core_state.build_pq_flight();
         let ports_query = core_state.seal_frame(0, &Frame::PortsQuery { carry: num_paths as u8 });
 
+        let (path, stripes) = (core_state.account.clone(), core_state.stripes);
         let core = Arc::new(Mutex::new(core_state));
-        let sockets = Arc::new(sockets);
+        let sockets = Arc::new(Sockets::new(sockets));
 
         for (sidx, peer, wire) in pq_flight {
             if let Some(addr) = peer {
-                let _ = sockets[sidx % sockets.len()].send_to(&wire, addr).await;
+                let _ = sockets.send(sidx, &wire, addr).await;
             }
         }
-        let _ = sockets[0].send_to(&ports_query.2, server_addr).await;
+        let _ = sockets.send(0, &ports_query.2, server_addr).await;
 
         let (tx_app, rx_app) = mpsc::channel(1024);
 
@@ -797,12 +1118,13 @@ impl TsubasaClient {
             let core_c = core.clone();
             let sockets_c = sockets.clone();
             let tx_c = tx_app.clone();
-            let obfs_c = obfs.clone();
+            let wire_c = wire.clone();
+            let mut rx = sockets.receiver(sock_idx);
             tasks.spawn(async move {
                 let mut rbuf = vec![0u8; 4096];
                 loop {
                     let res = tokio::select! {
-                        r = sockets_c[sock_idx].recv_from(&mut rbuf) => r,
+                        r = rx.recv_from(&mut rbuf) => r,
                         // 会话句柄已丢弃：结束任务，放掉套接字
                         _ = tx_c.closed() => return,
                     };
@@ -811,16 +1133,10 @@ impl TsubasaClient {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                         continue;
                     };
-                    let raw = match &obfs_c {
-                        Some(o) => match o.unwrap_in_place(&mut rbuf[..n]) {
-                            Some(v) => v,
-                            None => continue,
-                        },
-                        None => &mut rbuf[..n],
-                    };
+                    let Some(raw) = wire_c.open(&mut rbuf[..n]) else { continue };
                     let (deliveries, replies) = {
                         let mut g = core_c.lock().await;
-                        g.handle_packet(raw, from)
+                        g.handle_packet(raw, from, sock_idx)
                     };
                     for d in deliveries {
                         if tx_c.send(d).await.is_err() {
@@ -829,7 +1145,7 @@ impl TsubasaClient {
                     }
                     for (sidx, peer, pkt) in replies {
                         let addr = peer.unwrap_or(server_addr);
-                        let _ = sockets_c[sidx % sockets_c.len()].send_to(&pkt, addr).await;
+                        let _ = sockets_c.send(sidx, &pkt, addr).await;
                     }
                 }
             });
@@ -858,11 +1174,14 @@ impl TsubasaClient {
                     }
                     for (sidx, peer, pkt) in outgoing {
                         let addr = peer.unwrap_or(server_addr);
-                        let _ = sockets_c[sidx % sockets_c.len()].send_to(&pkt, addr).await;
+                        let _ = sockets_c.send(sidx, &pkt, addr).await;
                     }
                 }
             });
         }
+
+        let rebinder = Rebinder { core: core.clone(), sockets: sockets.clone(), server: server_addr, make };
+        tasks.spawn(rebinder.clone().watch(follow));
 
         // 后量子密钥交换完成前不能发业务数据，等它完成再返回
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -872,7 +1191,7 @@ impl TsubasaClient {
         })
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Tsubasa PQ handshake timed out"))?;
-        Ok(Self { _tasks: tasks, core, sockets, rx_app: Mutex::new(rx_app) })
+        Ok(Self { _tasks: tasks, core, path, stripes, sockets, rebinder, rx_app: Mutex::new(rx_app) })
     }
 
     /// 闲置时发一个保活包，对端会应答；太久没有任何回音则返回 `TimedOut`。每隔几秒调用一次。
@@ -887,18 +1206,19 @@ impl TsubasaClient {
             if idle < Duration::from_secs(20) {
                 return Ok(());
             }
-            core.seal_frame(0, &Frame::Keepalive(KeepaliveKind::Empty))
+            let main = core.main_path;
+            core.seal_frame(main, &Frame::Keepalive(KeepaliveKind::Empty))
         };
         if let Some(addr) = peer {
-            self.sockets[idx % self.sockets.len()].send_to(&wire, addr).await?;
+            self.sockets.send(idx, &wire, addr).await?;
         }
         Ok(())
     }
 
     /// 发送一个应用层 UDP 数据报。
     pub async fn send(&self, data: &[u8]) -> io::Result<()> {
-        let outgoing = self.core.lock().await.send_datagram(data);
-        send_packets(&self.sockets, outgoing).await.map(|_| ())
+        let outgoing = self.core.lock().await.send_datagram(data, true);
+        send_packets(&self.sockets, outgoing).await
     }
 
     /// 交给可靠流层使用：收到就递交，不为缺口等待；缺的由流层重传，不再另外用 HARQ 补一遍。
@@ -906,16 +1226,23 @@ impl TsubasaClient {
         let mut core = self.core.lock().await;
         core.reorder.disable();
         core.cfg.harq = false;
+        if core.stripes {
+            // 条带自己有冗余
+            core.cfg.fec = false;
+        }
     }
 
-    /// 发送一个数据报，返回随它发出的冗余包的字节数。`congested` 表示线路正在排队。
-    pub(super) async fn send_stream(&self, data: &[u8], congested: bool) -> io::Result<usize> {
+    /// 替流层发一个包。`data` 表示里面是数据；确认之类不占发送窗口。
+    pub(super) async fn send_stream(&self, pkt: &[u8], data: bool) -> io::Result<()> {
         let outgoing = {
             let mut core = self.core.lock().await;
-            core.congested = congested;
-            core.send_datagram(data)
+            core.send_datagram(pkt, data)
         };
         send_packets(&self.sockets, outgoing).await
+    }
+
+    pub(super) fn path(&self) -> Arc<Path> {
+        self.path.clone()
     }
 
     /// 接收一个已解密、纠错并重排后的应用层 UDP 数据报。
@@ -931,7 +1258,9 @@ pub struct TsubasaServerStream {
     session_id: u32,
     peer_addr: SocketAddr,
     core: Arc<Mutex<SessionCore>>,
-    sockets: Arc<Vec<UdpSocket>>,
+    path: Arc<Path>,
+    pub(super) stripes: bool,
+    sockets: Arc<Sockets>,
     rx_app: Mutex<mpsc::Receiver<Vec<u8>>>,
 }
 
@@ -949,8 +1278,8 @@ impl TsubasaServerStream {
     }
 
     pub async fn send(&self, data: &[u8]) -> io::Result<()> {
-        let outgoing = self.core.lock().await.send_datagram(data);
-        send_packets(&self.sockets, outgoing).await.map(|_| ())
+        let outgoing = self.core.lock().await.send_datagram(data, true);
+        send_packets(&self.sockets, outgoing).await
     }
 
     /// 交给可靠流层使用：收到就递交，不为缺口等待；缺的由流层重传，不再另外用 HARQ 补一遍。
@@ -958,16 +1287,23 @@ impl TsubasaServerStream {
         let mut core = self.core.lock().await;
         core.reorder.disable();
         core.cfg.harq = false;
+        if core.stripes {
+            // 条带自己有冗余
+            core.cfg.fec = false;
+        }
     }
 
-    /// 发送一个数据报，返回随它发出的冗余包的字节数。`congested` 表示线路正在排队。
-    pub(super) async fn send_stream(&self, data: &[u8], congested: bool) -> io::Result<usize> {
+    /// 替流层发一个包。`data` 表示里面是数据；确认之类不占发送窗口。
+    pub(super) async fn send_stream(&self, pkt: &[u8], data: bool) -> io::Result<()> {
         let outgoing = {
             let mut core = self.core.lock().await;
-            core.congested = congested;
-            core.send_datagram(data)
+            core.send_datagram(pkt, data)
         };
         send_packets(&self.sockets, outgoing).await
+    }
+
+    pub(super) fn path(&self) -> Arc<Path> {
+        self.path.clone()
     }
 
     pub async fn recv(&self) -> Option<Vec<u8>> {
@@ -975,9 +1311,14 @@ impl TsubasaServerStream {
     }
 }
 
+/// 握手之后客户端一直没用的会话留这么久。
+const UNUSED_FOR: Duration = Duration::from_secs(10);
+
 struct ServerSessionEntry {
     core: Arc<Mutex<SessionCore>>,
     tx_app: mpsc::Sender<Vec<u8>>,
+    /// 客户端还没在这个会话上发过东西。它可能重发过握手、用的是另一个应答；等它真用了再交给应用。
+    unused: Option<(SocketAddr, TsubasaServerStream)>,
 }
 
 #[derive(Clone)]
@@ -998,6 +1339,12 @@ impl UserRegistry {
             users.push((0, inbound_psk));
         }
         Self { inbound_psk, by_tag, users }
+    }
+
+    /// QUIC 样子的握手：是哪个用户，和客户端的能力。
+    fn admit(&self, hello: &Hello, now: u64) -> Option<(u64, [u8; 32], u64)> {
+        let hinted = self.by_tag.get(&hello.tag(&self.inbound_psk));
+        hinted.into_iter().chain(&self.users).find_map(|&(uid, psk)| Some((uid, psk, hello.authenticate(&psk, now)?)))
     }
 
     fn authenticate(&self, raw: &[u8], now: u64) -> Option<(u64, [u8; 32], ParsedInit)> {
@@ -1026,6 +1373,92 @@ pub struct TsubasaServer {
     registry: Arc<std::sync::RwLock<UserRegistry>>,
 }
 
+/// QUIC 样子的会话，按连接编号找。
+type Cids = Arc<std::sync::Mutex<HashMap<Cid, (u32, Short)>>>;
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 开新会话要用的东西。
+struct Host {
+    cfg: TsubasaConfig,
+    ports: Vec<u16>,
+    sockets: Arc<Sockets>,
+    sessions: Arc<Mutex<HashMap<u32, ServerSessionEntry>>>,
+    cids: Cids,
+    closed: Arc<AtomicBool>,
+}
+
+impl Host {
+    /// 0 是握手；混淆的包可能以 TLS 记录头 17 03 03 开头，避开免得认错。
+    fn new_id(&self) -> u32 {
+        loop {
+            let id = rand::rng().random::<u32>();
+            if id != 0 && id >> 8 != 0x170303 {
+                return id;
+            }
+        }
+    }
+
+    /// 开始一个会话。客户端用了它才交给应用。
+    async fn start(&self, mut core: SessionCore, user_id: u64, from: SocketAddr, sock_idx: usize) {
+        let sid = core.session_id;
+        core.paths.paths[0].local_socket_idx = sock_idx;
+        core.server_ports = self.ports.clone();
+        let ids = if let Wire::Quic(q) = &core.wire { q.cids.to_vec() } else { Vec::new() };
+        let (path, stripes) = (core.account.clone(), core.stripes);
+        let core = Arc::new(Mutex::new(core));
+        let (tx_app, rx_app) = mpsc::channel(4096);
+        let stream = TsubasaServerStream {
+            user_id,
+            session_id: sid,
+            peer_addr: from,
+            core: core.clone(),
+            path,
+            stripes,
+            sockets: self.sockets.clone(),
+            rx_app: Mutex::new(rx_app),
+        };
+        let entry = ServerSessionEntry { core: core.clone(), tx_app: tx_app.clone(), unused: Some((from, stream)) };
+        self.sessions.lock().await.insert(sid, entry);
+
+        let (sockets, sessions, cids, closed) = (self.sockets.clone(), self.sessions.clone(), self.cids.clone(), self.closed.clone());
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                interval.tick().await;
+                // 服务端或会话句柄已丢弃：结束会话，放掉套接字
+                if closed.load(Ordering::Relaxed) || tx_app.is_closed() {
+                    break;
+                }
+                let (deliveries, outgoing, expired) = {
+                    let mut g = core.lock().await;
+                    let (d, o) = g.poll_periodic();
+                    let limit = if g.paths.paths[0].rx_packets == 0 { UNUSED_FOR } else { Duration::from_secs(180) };
+                    (d, o, g.last_rx.elapsed() > limit)
+                };
+                if expired {
+                    break;
+                }
+                for d in deliveries {
+                    let _ = tx_app.try_send(d);
+                }
+                for (sidx, peer, pkt) in outgoing {
+                    if let Some(addr) = peer {
+                        let _ = sockets.send(sidx, &pkt, addr).await;
+                    }
+                }
+            }
+            sessions.lock().await.remove(&sid);
+            let mut cids = lock(&cids);
+            for id in ids {
+                cids.remove(&id);
+            }
+        });
+    }
+}
+
 impl Drop for TsubasaServer {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Relaxed);
@@ -1048,47 +1481,121 @@ impl TsubasaServer {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "at least one listen address required"));
         }
         let mut sockets = Vec::with_capacity(listen_addrs.len());
-        let mut ports = Vec::with_capacity(listen_addrs.len());
         for addr in listen_addrs {
-            let s = UdpSocket::bind(addr).await?;
-            grow_buffers(&s);
-            ports.push(s.local_addr()?.port());
-            sockets.push(s);
+            sockets.push(Socket::bind(addr)?);
         }
-        let sockets = Arc::new(sockets);
+        Self::serve(sockets, cfg, users)
+    }
+
+    pub(super) fn serve(sockets: Vec<Socket>, cfg: TsubasaConfig, users: Vec<(u64, [u8; 32])>) -> io::Result<Self> {
+        let ports = sockets.iter().map(|s| s.local_addr().map(|a| a.port())).collect::<io::Result<Vec<_>>>()?;
+        let sockets = Arc::new(Sockets::new(sockets));
         let sessions: Arc<Mutex<HashMap<u32, ServerSessionEntry>>> = Arc::new(Mutex::new(HashMap::new()));
         let replay = Arc::new(Mutex::new(HandshakeReplayCache::new()));
-        let obfs = cfg.obfs.then(|| Obfuscator::new(&cfg.psk, cfg.prefix_style));
+        // 混不混淆由客户端决定，两种都认，按它用的那种回
+        let obfs = Obfuscator::new(&cfg.psk, cfg.prefix_style);
         let (tx_accept, rx_accept) = mpsc::channel(128);
         let closed = Arc::new(AtomicBool::new(false));
         let mut recv_tasks = Vec::with_capacity(sockets.len());
         let registry = Arc::new(std::sync::RwLock::new(UserRegistry::new(cfg.psk, users)));
+        let cids: Cids = Arc::default();
+        let (site, budget) = (Site::default(), Arc::new(Budget::new()));
+        if let Some(name) = cfg.site.clone() {
+            recv_tasks.push(tokio::spawn(site.clone().follow(name)).abort_handle());
+        }
 
         for sock_idx in 0..sockets.len() {
-            let closed_c = closed.clone();
             let sockets_c = sockets.clone();
             let sessions_c = sessions.clone();
             let replay_c = replay.clone();
-            let cfg_c = cfg.clone();
+            let cids_c = cids.clone();
             let obfs_c = obfs.clone();
-            let ports_c = ports.clone();
             let tx_accept_c = tx_accept.clone();
             let registry_c = registry.clone();
+            let mut door = Door::new(site.clone(), budget.clone(), sockets.clone(), sock_idx);
+            let host = Host {
+                cfg: cfg.clone(),
+                ports: ports.clone(),
+                sockets: sockets.clone(),
+                sessions: sessions.clone(),
+                cids: cids.clone(),
+                closed: closed.clone(),
+            };
 
+            let mut rx = sockets.receiver(sock_idx);
             let task = tokio::spawn(async move {
                 let mut rbuf = vec![0u8; 4096];
+                let mut tick = tokio::time::interval(TICK);
                 loop {
+                    let got = tokio::select! {
+                        r = rx.recv_from(&mut rbuf) => r,
+                        _ = tick.tick() => {
+                            for (to, flight) in door.tick() {
+                                for d in flight {
+                                    let _ = sockets_c.send(sock_idx, &d, to).await;
+                                }
+                            }
+                            continue;
+                        }
+                    };
                     // 某次发送引来的 ICMP 错误会从这里冒出来，不能因此停掉整个端口
-                    let Ok((n, from)) = sockets_c[sock_idx].recv_from(&mut rbuf).await else {
+                    let Ok((n, from)) = got else {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                         continue;
                     };
-                    let raw = match &obfs_c {
-                        Some(o) => match o.unwrap_in_place(&mut rbuf[..n]) {
+                    let Some(&[b0, b1, b2, b3]) = rbuf[..n].first_chunk::<4>() else { continue };
+                    let plain = [b0, b1, b2, b3] == [0; 4] || sessions_c.lock().await.contains_key(&u32::from_be_bytes([b0, b1, b2, b3]));
+                    // QUIC 样子的：短包头按连接编号认会话，长包头是握手
+                    let look = short_cid(&rbuf[..n]).filter(|_| !plain).and_then(|c| lock(&cids_c).get(&c).cloned());
+                    if !plain && look.is_none() && b0 & 0x80 != 0 {
+                        match door.on_long(from, &rbuf[..n]) {
+                            Visit::Hello(hello) => {
+                                let now = unix_now_secs();
+                                let auth = registry_c.read().unwrap().admit(&hello, now);
+                                let fresh = auth.is_some() && replay_c.lock().await.check_and_insert(hello.eph, now);
+                                let id = host.new_id();
+                                let opened = match auth.filter(|_| fresh) {
+                                    Some((uid, psk, caps)) => door
+                                        .admitted(from)
+                                        .and_then(|(dcid, seen)| hello.accept(&psk, caps & offered(&host.cfg), id, &dcid).map(|(o, r)| (uid, o, r, seen))),
+                                    None => {
+                                        door.stranger(from);
+                                        None
+                                    }
+                                };
+                                if let Some((uid, o, mut reply, seen)) = opened {
+                                    // 会话先备好，再应答
+                                    lock(&host.cids).extend(o.look.cids.iter().map(|c| (*c, (id, o.look.clone()))));
+                                    let core = SessionCore::new(false, o.keys, from, host.cfg.clone(), Wire::Quic(o.look)).with_hybrid(o.hybrid);
+                                    host.start(core, uid, from, sock_idx).await;
+                                    for d in reply.flight(seen) {
+                                        let _ = sockets_c.send(sock_idx, &d, from).await;
+                                    }
+                                    door.welcome(from, reply);
+                                }
+                            }
+                            Visit::Again(flight) => {
+                                for d in flight {
+                                    let _ = sockets_c.send(sock_idx, &d, from).await;
+                                }
+                            }
+                            Visit::Handled => {}
+                        }
+                        continue;
+                    }
+                    let raw = if plain {
+                        &mut rbuf[..n]
+                    } else if let Some((id, look)) = look {
+                        match look.open(&mut rbuf[..n]) {
+                            Some(v) if v[..4] == id.to_be_bytes() => v,
+                            _ => continue,
+                        }
+                    } else {
+                        door.on_other(from, &rbuf[..n]);
+                        match obfs_c.unwrap_in_place(&mut rbuf[..n]) {
                             Some(v) => v,
                             None => continue,
-                        },
-                        None => &mut rbuf[..n],
+                        }
                     };
 
                     // 1. 握手请求（前 4 字节为 0）
@@ -1107,85 +1614,19 @@ impl TsubasaServer {
                                 continue;
                             }
                         }
-                        let sid = {
-                            let mut s = rand::rng().random::<u32>();
-                            if s == 0 {
-                                s = 1;
-                            }
-                            s
-                        };
-                        let server_caps = if cfg_c.pq { CAP_PQ } else { 0 };
+                        let sid = host.new_id();
+                        let server_caps = offered(&host.cfg);
                         match build_handshake_response(&matched_psk, &init, server_caps, sid) {
                             Ok((keys, resp_pkt)) => {
-                                let wire = match &obfs_c {
-                                    Some(o) => o.wrap(&resp_pkt),
-                                    None => resp_pkt,
-                                };
-                                let _ = sockets_c[sock_idx].send_to(&wire, from).await;
+                                let wire = if plain { resp_pkt } else { obfs_c.wrap(&resp_pkt) };
+                                let _ = sockets_c.send(sock_idx, &wire, from).await;
 
-                                let mut core_state = SessionCore::new(false, keys, from, cfg_c.clone());
-                                core_state.paths.paths[0].local_socket_idx = sock_idx;
-                                core_state.server_ports = ports_c.clone();
-                                let core_arc = Arc::new(Mutex::new(core_state));
-                                let (tx_app, rx_app) = mpsc::channel(4096);
-
-                                {
-                                    let mut sg = sessions_c.lock().await;
-                                    sg.insert(sid, ServerSessionEntry { core: core_arc.clone(), tx_app: tx_app.clone() });
-                                }
-
-                                // 启动该会话的周期维护任务
-                                let core_p = core_arc.clone();
-                                let sockets_p = sockets_c.clone();
-                                let sessions_p = sessions_c.clone();
-                                let closed_p = closed_c.clone();
-                                tokio::spawn(async move {
-                                    let mut interval = tokio::time::interval(Duration::from_millis(10));
-                                    loop {
-                                        interval.tick().await;
-                                        // 服务端或会话句柄已丢弃：结束会话，放掉套接字
-                                        if closed_p.load(Ordering::Relaxed) || tx_app.is_closed() {
-                                            sessions_p.lock().await.remove(&sid);
-                                            return;
-                                        }
-                                        let (deliveries, outgoing, expired) = {
-                                            let mut g = core_p.lock().await;
-                                            let (d, o) = g.poll_periodic();
-                                            let exp = g.last_rx.elapsed() > Duration::from_secs(180);
-                                            (d, o, exp)
-                                        };
-                                        if expired {
-                                            sessions_p.lock().await.remove(&sid);
-                                            break;
-                                        }
-                                        for d in deliveries {
-                                            let _ = tx_app.try_send(d);
-                                        }
-                                        for (sidx, peer, pkt) in outgoing {
-                                            if let Some(addr) = peer {
-                                                let _ = sockets_p[sidx % sockets_p.len()].send_to(&pkt, addr).await;
-                                            }
-                                        }
-                                    }
-                                });
-
-                                let stream = TsubasaServerStream {
-                                    user_id,
-                                    session_id: sid,
-                                    peer_addr: from,
-                                    core: core_arc,
-                                    sockets: sockets_c.clone(),
-                                    rx_app: Mutex::new(rx_app),
-                                };
-                                // 排队的新会话太多：放弃这个，客户端会重新握手
-                                let _ = tx_accept_c.try_send(stream);
+                                let wire = if plain { Wire::Plain } else { Wire::Obfs(obfs_c.clone()) };
+                                host.start(SessionCore::new(false, keys, from, host.cfg.clone(), wire), user_id, from, sock_idx).await;
                             }
                             Err((_, _, refuse_pkt)) => {
-                                let wire = match &obfs_c {
-                                    Some(o) => o.wrap(&refuse_pkt),
-                                    None => refuse_pkt,
-                                };
-                                let _ = sockets_c[sock_idx].send_to(&wire, from).await;
+                                let wire = if plain { refuse_pkt } else { obfs_c.wrap(&refuse_pkt) };
+                                let _ = sockets_c.send(sock_idx, &wire, from).await;
                             }
                         }
                         continue;
@@ -1204,22 +1645,29 @@ impl TsubasaServer {
                         continue;
                     };
 
-                    let (deliveries, replies) = {
+                    let (deliveries, replies, first) = {
                         let mut g = core_arc.lock().await;
-                        let counter_peek = u64::from_be_bytes(raw[4..12].try_into().unwrap_or([0; 8]));
-                        let (_, pid, _) = unpack_counter(counter_peek);
-                        if (pid as usize) < MAX_PATHS {
-                            g.paths.paths[pid as usize].local_socket_idx = sock_idx;
-                        }
-                        g.handle_packet(raw, from)
+                        let before = g.paths.paths[0].rx_packets;
+                        let (d, r) = g.handle_packet(raw, from, sock_idx);
+                        (d, r, before == 0 && g.paths.paths[0].rx_packets > 0)
                     };
+                    if first {
+                        let mut sg = sessions_c.lock().await;
+                        let used = sg.get_mut(&sid).and_then(|e| e.unused.take());
+                        if let Some((peer, stream)) = used {
+                            // 同一个客户端重发握手留下的其他会话，不会再用了
+                            sg.retain(|_, e| e.unused.as_ref().is_none_or(|(p, _)| *p != peer));
+                            // 排队的新会话太多：放弃这个，客户端会重新握手
+                            let _ = tx_accept_c.try_send(stream);
+                        }
+                    }
                     // 应用来不及收就丢，和线路丢包一样；等它会卡住同端口的所有会话
                     for d in deliveries {
                         let _ = tx_app.try_send(d);
                     }
                     for (sidx, peer, pkt) in replies {
                         if let Some(addr) = peer {
-                            let _ = sockets_c[sidx % sockets_c.len()].send_to(&pkt, addr).await;
+                            let _ = sockets_c.send(sidx, &pkt, addr).await;
                         }
                     }
                 }

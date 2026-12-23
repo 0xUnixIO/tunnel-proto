@@ -151,38 +151,25 @@ fn test_frame_shaping_calib_and_reorder() {
     assert_eq!(r_seq, 10);
     assert_eq!(r_data.len(), 1600);
 
-    // Calibrator 二分探测模拟（模拟窗口 [320, 520] 被丢弃）
+    // 探测包长：线路丢弃 [320, 520] 之间的包
     let mut cal = Calibrator::new(1380);
-    let mut req = cal.start();
-    let mut done: Option<tunnel_proto::tsubasa::calib::CalibResult> = None;
-    for _ in 0..30 {
-        if let Some(res) = done {
-            assert!((318..=324).contains(&res.low), "low={}", res.low);
-            assert!((518..=524).contains(&res.high), "high={}", res.high);
+    let mut done = None;
+    for _ in 0..200 {
+        let (req, d) = cal.poll(Duration::ZERO);
+        done = d;
+        if done.is_some() {
             break;
         }
-        if let Some((round, probes)) = req.take() {
+        if let Some((round, probes)) = req {
             for (sz, _) in probes {
                 if !(320..=520).contains(&sz) {
-                    let (nr, d) = cal.on_probe(round, sz);
-                    if nr.is_some() {
-                        req = nr;
-                    }
-                    if d.is_some() {
-                        done = d;
-                    }
+                    cal.on_probe(round, sz);
                 }
-            }
-            if req.is_none() && done.is_none() {
-                // 模拟超时推进
-                std::thread::sleep(Duration::from_millis(610));
-                let (nr, d) = cal.poll();
-                req = nr;
-                done = d;
             }
         }
     }
-    assert!(cal.is_done());
+    let res = done.expect("calibrated");
+    assert_eq!((res.low, res.high, res.largest), (320, 520, 1380));
 
     // ReorderBuffer 乱序重排
     let mut rb = ReorderBuffer::new(true, Duration::from_millis(30));

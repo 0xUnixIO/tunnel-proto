@@ -1,6 +1,6 @@
 [package]
 name = "tunnel-proto"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 publish = false
 description = "隧道协议 SDK：AnyTLS、Shadowsocks 2022、UoT，服务端与客户端共用"
@@ -61,3 +61,7 @@ tokio = { version = "1", features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "deny"
+
+# 丢包线路的测试要算很多冗余，不优化会慢十倍
+[profile.test]
+opt-level = 2
