@@ -1363,9 +1363,16 @@ impl TsubasaMux {
         }
     }
 
-    /// 多久没收到对端的包。每 20 秒左右保活一次，远超过它就是线路断了。
+    /// 多久没有动静：没收到对端的包，空闲时也没有开始发新的。每 20 秒左右保活一次，远超过它就是线路断了。
     pub fn idle(&self) -> Duration {
         self.shared.lock().heard.elapsed()
+    }
+
+    /// 发出去的东西还在等确认时，多久没收到对端的任何包；没有在等就是 `None`。
+    /// 远超过往返时延就是线路不通了，不必等到会话自己断开。
+    pub fn unanswered(&self) -> Option<Duration> {
+        let st = self.shared.lock();
+        st.waiting().then(|| st.heard.elapsed())
     }
 
     pub fn stats(&self) -> MuxStats {

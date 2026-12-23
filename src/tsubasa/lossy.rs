@@ -348,6 +348,40 @@ fn over(lines: &[Line], paths: usize, cut: Option<u64>, seed: u64, secs: usize) 
     })
 }
 
+/// 线路突然不通：发了东西没回音要能马上看出来，平时不误报。
+#[test]
+fn silence_after_sending_is_noticed() {
+    (1..=8).for_each(silence);
+}
+
+fn silence(seed: u64) {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+    rt.block_on(async {
+        let cfg = TsubasaConfig::from_psk([7; 32]);
+        let (near, far) = line_from(Line { loss: 0.07, run: 2.5, ..CLEAN }, seed, 1000);
+        serve(vec![far], &cfg);
+        let (cut, peer) = (near.cut.clone(), near.peer);
+        let mut near = Some(near);
+        let make = Mutex::new(move || near.take().map(|e| Socket::Line(Arc::new(e))).ok_or_else(|| std::io::ErrorKind::NotFound.into()));
+        let client = TsubasaClient::connect_over(peer, cfg, Maker::Given(Arc::new(move || (make.lock().unwrap())()))).await.unwrap();
+        let mux = TsubasaMux::from_client(Arc::new(client));
+        let to = Target::domain("example.com", 80).unwrap();
+        let mut kept = Vec::new();
+        for _ in 0..20 {
+            kept.push(mux.open_stream(&to).await.unwrap());
+            for _ in 0..30 {
+                sleep(Duration::from_millis(100)).await;
+                assert!(mux.unanswered().is_none_or(|t| t < Duration::from_secs(2)), "{seed} {:?}", mux.unanswered());
+            }
+        }
+        cut.store(true, Relaxed);
+        sleep(Duration::from_secs(3)).await;
+        kept.push(mux.open_stream(&to).await.unwrap());
+        sleep(Duration::from_millis(2100)).await;
+        assert!(mux.unanswered().is_some_and(|t| t >= Duration::from_secs(2)), "{:?}", mux.unanswered());
+    });
+}
+
 fn mean(v: &[f64]) -> f64 {
     v.iter().sum::<f64>() / v.len() as f64
 }
