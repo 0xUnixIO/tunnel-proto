@@ -281,6 +281,7 @@ mod tests {
         tokio::spawn(async move {
             let mut backs: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
             let mut buf = vec![0; MAX_PACKET];
+            #[allow(clippy::map_entry)] // 中间要等待
             loop {
                 let Ok((n, from)) = front.recv_from(&mut buf).await else { continue };
                 if blocked.load(Relaxed) {
