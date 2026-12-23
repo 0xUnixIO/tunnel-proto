@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -11,7 +12,7 @@ use tokio::time::Instant;
 
 use rand::RngExt;
 use rand::seq::IndexedRandom;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::AbortHandle;
 
@@ -32,6 +33,7 @@ use super::rate::{Path, Report};
 use super::reorder::{DEFAULT_REORDER_HOLD, ReorderBuffer};
 use super::shaping::{ShapeConfig, ShapingPolicy};
 use super::site::{Budget, Door, Site, TICK, Visit};
+use super::tcp::{Dialed, Hub};
 
 /// Tsubasa 会话配置。
 #[derive(Clone, Debug)]
@@ -60,6 +62,8 @@ pub struct TsubasaConfig {
     pub paths: usize,
     /// 流的数据按条带发，丢了补冗余而不是重传。对端是老版本时自动不用。
     pub stripes: bool,
+    /// UDP 不通时改走 TCP，通了再换回来。服务端在同一个端口号上也收 TCP（端口被别的程序占着就不收）。
+    pub tcp: bool,
 }
 
 impl TsubasaConfig {
@@ -87,6 +91,7 @@ impl TsubasaConfig {
             initial_shape: ShapeConfig::default(),
             paths: 1,
             stripes: true,
+            tcp: true,
         }
     }
 }
@@ -558,6 +563,7 @@ impl SessionCore {
         };
         // 这些都是对报告的回应，再为它们报告就会没完没了
         let is_ack_only = matches!(frame, Frame::Ack { .. } | Frame::FecCfg { .. });
+        let known = self.paths.paths[path_id as usize].peer_addr == Some(from_addr);
         let Some(moved) = self.paths.paths[path_id as usize].accept_rx(counter, pkt_len, from_addr, socket, is_ack_only) else {
             return (Vec::new(), Vec::new());
         };
@@ -581,6 +587,11 @@ impl SessionCore {
 
         let mut app_deliveries = Vec::new();
         let mut replies = Vec::new();
+        // 客户端从新套接字试探通不通：原路回一声。等平常的报告不行，旧套接字上还有数据时地址又被拉回去了
+        if !known && !self.is_client && matches!(frame, Frame::Keepalive(KeepaliveKind::Empty)) {
+            let (_, _, wire) = self.seal_frame(path_id, &Frame::Keepalive(KeepaliveKind::Empty));
+            replies.push((socket, Some(from_addr), wire));
+        }
 
         match frame {
             Frame::Kem { kind, n, index, seed, data } => {
@@ -868,6 +879,8 @@ fn offered(cfg: &TsubasaConfig) -> u64 {
 }
 
 type Make = Arc<dyn Fn() -> io::Result<Socket> + Send + Sync>;
+/// 连一条到服务端的 TCP。
+pub(super) type Dial = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>> + Send + Sync>;
 
 /// 客户端的套接字从哪来。
 pub(super) enum Maker {
@@ -881,6 +894,33 @@ pub(super) enum Maker {
 /// 所以没回音时不能死守一个端口，每隔这么久再加一个新的一起试，先通的赢。
 const NEXT_SOCKET: Duration = Duration::from_millis(300);
 const MAX_TRIES: usize = 8;
+/// UDP 这么久还没回音，就同时试 TCP，先通的赢。
+const TCP_AFTER: Duration = Duration::from_millis(1500);
+/// 走着 TCP 时隔多久试一次 UDP，不通就加倍。
+const UDP_AGAIN: (Duration, Duration) =
+    if cfg!(test) { (Duration::from_secs(2), Duration::from_secs(4)) } else { (Duration::from_secs(15), Duration::from_secs(300)) };
+
+async fn dialed(dial: Option<Dial>, server: SocketAddr) -> io::Result<Socket> {
+    let dial = dial.ok_or(io::ErrorKind::Unsupported)?;
+    tokio::time::sleep(TCP_AFTER).await;
+    let s = tokio::time::timeout(Duration::from_secs(5), dial()).await??;
+    Ok(Socket::Dialed(Dialed::new(s, server)?))
+}
+
+/// 先成的赢；都不成时报 UDP 那边的错。
+async fn either<T>(udp: impl Future<Output = io::Result<T>>, tcp: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::pin!(udp, tcp);
+    tokio::select! {
+        r = &mut udp => match r {
+            Ok(v) => Ok(v),
+            Err(e) => tcp.await.map_err(|_| e),
+        },
+        r = &mut tcp => match r {
+            Ok(v) => Ok(v),
+            Err(_) => udp.await,
+        },
+    }
+}
 
 /// 依次试最多 [`MAX_TRIES`] 个，前一个还没结果就加下一个，返回先成的。出错不是因为超时的直接返回。
 async fn first_of<T: Send + 'static, F: Future<Output = io::Result<T>> + Send + 'static>(mut next: impl FnMut() -> Option<F>) -> io::Result<T> {
@@ -922,6 +962,17 @@ pub(super) struct Rebinder {
     sockets: Arc<Sockets>,
     server: SocketAddr,
     make: Option<Make>,
+    dial: Option<Dial>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Why {
+    /// 设备换了网络。
+    Moved,
+    /// 没有回音。服务端有几个端口时换一个试试，原来的端口可能被封了。
+    Dead,
+    /// 走着 TCP，看看 UDP 通了没有。
+    Back,
 }
 
 impl Rebinder {
@@ -929,7 +980,7 @@ impl Rebinder {
         let mut all = tokio::task::JoinSet::new();
         for id in 0..self.sockets.len() as u8 {
             let me = self.clone();
-            all.spawn(async move { me.replace(id, false).await });
+            all.spawn(async move { me.replace(id, Why::Moved).await });
         }
         while let Some(r) = all.join_next().await {
             r.map_err(io::Error::other)??;
@@ -937,40 +988,21 @@ impl Rebinder {
         Ok(())
     }
 
-    /// 换成一个试过能通的套接字。都不通就换成新的，等以后再说。
-    /// `elsewhere`：服务端有几个端口时换一个试试，原来的端口可能被封了。
-    async fn replace(&self, id: u8, elsewhere: bool) -> io::Result<()> {
+    /// 换成一个试过能通的套接字。都不通就换成新的，等以后再说；只是想换回 UDP 时则不动。
+    async fn replace(&self, id: u8, why: Why) -> io::Result<()> {
         let make = self.make.clone().ok_or(io::ErrorKind::Unsupported)?;
         let mut spare = Some(make()?);
-        let won = first_of(|| {
+        let udp = first_of(|| {
             let socket = spare.take().or_else(|| make().ok())?;
-            let core = self.core.clone();
-            let server = self.server;
-            Some(async move {
-                let (wire, to, out, session) = {
-                    let mut core = core.lock().await;
-                    let port = if elsewhere { core.server_ports.choose(&mut rand::rng()).copied() } else { None };
-                    let to = port.map(|p| SocketAddr::new(server.ip(), p)).or(core.paths.paths[id as usize].peer_addr).unwrap_or(server);
-                    let out = core.seal_frame(id, &Frame::Keepalive(KeepaliveKind::Empty)).2;
-                    (core.wire.clone(), to, out, core.session_id)
-                };
-                socket.send_to(&out, to).await?;
-                let mut buf = vec![0; 4096];
-                let answered = async {
-                    loop {
-                        let (n, from) = socket.recv_from(&mut buf).await?;
-                        if from == to && wire.open(&mut buf[..n]).is_some_and(|p| p.starts_with(&session.to_be_bytes())) {
-                            return io::Result::Ok(());
-                        }
-                    }
-                };
-                tokio::time::timeout(Duration::from_secs(1), answered).await??;
-                Ok((socket, to))
-            })
-        })
-        .await;
-        let (socket, to) = match won {
+            Some(self.clone().answers(id, socket, why == Why::Dead))
+        });
+        // 还有别的路径通着就不必走 TCP
+        let alone = !self.core.lock().await.paths.paths.iter().any(|p| p.id != id && p.active && p.peer_addr.is_some());
+        let dial = self.dial.clone().filter(|_| why != Why::Back && alone);
+        let tcp = async { self.clone().answers(id, dialed(dial, self.server).await?, false).await };
+        let (socket, to) = match either(udp, tcp).await {
             Ok(w) => w,
+            Err(e) if why == Why::Back => return Err(e),
             Err(_) => (make()?, self.server),
         };
         self.sockets.replace(id as usize, socket);
@@ -981,6 +1013,30 @@ impl Rebinder {
         };
         self.sockets.send(i, &wire, to).await?;
         Ok(())
+    }
+
+    /// 从这个套接字问一声，等到了服务端的回音就还给调用方。
+    async fn answers(self, id: u8, socket: Socket, elsewhere: bool) -> io::Result<(Socket, SocketAddr)> {
+        let (wire, to, out, session) = {
+            let mut core = self.core.lock().await;
+            let port = if elsewhere { core.server_ports.choose(&mut rand::rng()).copied() } else { None };
+            let to = port.map(|p| SocketAddr::new(self.server.ip(), p)).or(core.paths.paths[id as usize].peer_addr).unwrap_or(self.server);
+            let to = if socket.is_tcp() { self.server } else { to };
+            let out = core.seal_frame(id, &Frame::Keepalive(KeepaliveKind::Empty)).2;
+            (core.wire.clone(), to, out, core.session_id)
+        };
+        socket.send_to(&out, to).await?;
+        let mut buf = vec![0; 4096];
+        let answered = async {
+            loop {
+                let (n, from) = socket.recv_from(&mut buf).await?;
+                if from == to && wire.open(&mut buf[..n]).is_some_and(|p| p.starts_with(&session.to_be_bytes())) {
+                    return io::Result::Ok(());
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), answered).await??;
+        Ok((socket, to))
     }
 
     /// 系统现在会从哪个地址去服务端。
@@ -999,6 +1055,8 @@ impl Rebinder {
         let mut route = follow.then(|| self.route()).flatten();
         let mut next = vec![(Instant::now(), Duration::from_secs(1)); self.sockets.len()];
         let mut dead: Vec<u8> = Vec::new();
+        // 走着 TCP 的路径下次何时试 UDP、之后再隔多久
+        let mut back: Vec<Option<(Instant, Duration)>> = vec![None; self.sockets.len()];
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {
             tick.tick().await;
@@ -1026,7 +1084,19 @@ impl Rebinder {
                 // 上次换过之后好了一阵的，从头算
                 *wait = if now - *at > Duration::from_secs(60) { Duration::from_secs(1) } else { (*wait * 2).min(Duration::from_secs(30)) };
                 *at = now + *wait;
-                let _ = self.replace(id, true).await;
+                let _ = self.replace(id, Why::Dead).await;
+            }
+            for (id, plan) in back.iter_mut().enumerate() {
+                if !self.sockets.get(id).is_tcp() {
+                    *plan = None;
+                    continue;
+                }
+                let (at, wait) = plan.get_or_insert((now + UDP_AGAIN.0, UDP_AGAIN.0));
+                if now >= *at {
+                    let _ = self.replace(id as u8, Why::Back).await;
+                    *wait = (*wait * 2).min(UDP_AGAIN.1);
+                    *at = Instant::now() + *wait;
+                }
             }
         }
     }
@@ -1048,7 +1118,13 @@ impl TsubasaClient {
     /// 设备换了网络、或线路断了会自动换套接字，会话不断。
     pub async fn connect(server_addr: SocketAddr, cfg: TsubasaConfig) -> io::Result<Self> {
         let any: SocketAddr = if server_addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
-        let client = Self::connect_over(server_addr, cfg, Maker::Any(Arc::new(move || Socket::bind(any)))).await?;
+        let client = Self::connect_over(
+            server_addr,
+            cfg,
+            Maker::Any(Arc::new(move || Socket::bind(any))),
+            Some(Arc::new(move || Box::pin(TcpStream::connect(server_addr)))),
+        )
+        .await?;
         Ok(client)
     }
 
@@ -1059,12 +1135,36 @@ impl TsubasaClient {
         cfg: TsubasaConfig,
         make: impl Fn() -> io::Result<UdpSocket> + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        Self::connect_over(server_addr, cfg, Maker::Given(Arc::new(move || make().map(Socket::Udp)))).await
+        Self::connect_over(server_addr, cfg, Maker::Given(Arc::new(move || make().map(Socket::Udp))), None).await
+    }
+
+    /// 同 [`Self::connect_with`]，另外给出怎样连一条到服务端的 TCP：UDP 不通时改走它，通了再换回来。
+    pub async fn connect_with_tcp<F>(
+        server_addr: SocketAddr,
+        cfg: TsubasaConfig,
+        make: impl Fn() -> io::Result<UdpSocket> + Send + Sync + 'static,
+        dial: impl Fn() -> F + Send + Sync + 'static,
+    ) -> io::Result<Self>
+    where
+        F: Future<Output = io::Result<TcpStream>> + Send + 'static,
+    {
+        Self::connect_over(server_addr, cfg, Maker::Given(Arc::new(move || make().map(Socket::Udp))), Some(Arc::new(move || Box::pin(dial())))).await
+    }
+
+    /// 服务端报来的真实端口会让测试绕过中间的转发。
+    #[cfg(test)]
+    pub(super) async fn forget_ports(&self) {
+        self.core.lock().await.server_ports.clear();
+    }
+
+    /// 现在是不是走着 TCP。
+    pub fn over_tcp(&self) -> bool {
+        (0..self.sockets.len()).any(|i| self.sockets.get(i).is_tcp())
     }
 
     /// 用调用方准备好的套接字建连，数量要等于 `cfg.paths`。套接字固定，线路断了不会自己换；要能换用 [`Self::connect_with`]。
     pub async fn connect_with_sockets(server_addr: SocketAddr, cfg: TsubasaConfig, sockets: Vec<UdpSocket>) -> io::Result<Self> {
-        Self::connect_over(server_addr, cfg, Maker::Fixed(sockets.into_iter().map(Socket::Udp).collect())).await
+        Self::connect_over(server_addr, cfg, Maker::Fixed(sockets.into_iter().map(Socket::Udp).collect()), None).await
     }
 
     /// 给每条路径换一个新套接字：设备换了网络时调用，会话不断。
@@ -1149,7 +1249,8 @@ impl TsubasaClient {
         Err(io::Error::new(io::ErrorKind::TimedOut, "tsubasa handshake timed out"))
     }
 
-    pub(super) async fn connect_over(server_addr: SocketAddr, cfg: TsubasaConfig, maker: Maker) -> io::Result<Self> {
+    pub(super) async fn connect_over(server_addr: SocketAddr, cfg: TsubasaConfig, maker: Maker, dial: Option<Dial>) -> io::Result<Self> {
+        let dial = dial.filter(|_| cfg.tcp);
         let num_paths = cfg.paths.clamp(1, MAX_PATHS);
         let (mut sockets, make, follow) = match maker {
             Maker::Fixed(s) => (s, None, false),
@@ -1161,18 +1262,19 @@ impl TsubasaClient {
         }
         let mut tasks = tokio::task::JoinSet::new();
         let mut first = Some(sockets.remove(0));
-        let (socket, mut core_state) = first_of(|| {
+        let open = move |socket: Socket, cfg: TsubasaConfig| async move {
+            let core = match cfg.look.clone() {
+                Some(name) => Self::open_quic(&socket, server_addr, cfg, &name).await?,
+                None => Self::open_plain(&socket, server_addr, cfg).await?,
+            };
+            io::Result::Ok((socket, core))
+        };
+        let udp = first_of(|| {
             let socket = first.take().or_else(|| make.as_ref()?().ok())?;
-            let cfg = cfg.clone();
-            Some(async move {
-                let core = match cfg.look.clone() {
-                    Some(name) => Self::open_quic(&socket, server_addr, cfg, &name).await?,
-                    None => Self::open_plain(&socket, server_addr, cfg).await?,
-                };
-                Ok((socket, core))
-            })
-        })
-        .await?;
+            Some(open(socket, cfg.clone()))
+        });
+        let tcp = async { open(dialed(dial.clone(), server_addr).await?, cfg.clone()).await };
+        let (socket, mut core_state) = either(udp, tcp).await?;
         sockets.insert(0, socket);
         let wire = core_state.wire.clone();
         // 初始化客户端多路径
@@ -1264,7 +1366,7 @@ impl TsubasaClient {
             });
         }
 
-        let rebinder = Rebinder { core: core.clone(), sockets: sockets.clone(), server: server_addr, make };
+        let rebinder = Rebinder { core: core.clone(), sockets: sockets.clone(), server: server_addr, make, dial };
         tasks.spawn(rebinder.clone().watch(follow));
 
         // 后量子密钥交换完成前不能发业务数据，等它完成再返回
@@ -1568,11 +1670,19 @@ impl TsubasaServer {
         for addr in listen_addrs {
             sockets.push(Socket::bind(addr)?);
         }
+        if cfg.tcp {
+            for i in 0..sockets.len() {
+                // 端口号可能被别的程序的 TCP 占着：只收 UDP
+                if let Ok(hub) = Hub::bind(sockets[i].local_addr()?, cfg.site.clone()) {
+                    sockets.push(Socket::Hub(hub));
+                }
+            }
+        }
         Self::serve(sockets, cfg, users)
     }
 
     pub(super) fn serve(sockets: Vec<Socket>, cfg: TsubasaConfig, users: Vec<(u64, [u8; 32])>) -> io::Result<Self> {
-        let ports = sockets.iter().map(|s| s.local_addr().map(|a| a.port())).collect::<io::Result<Vec<_>>>()?;
+        let ports = sockets.iter().filter(|s| !matches!(s, Socket::Hub(_))).map(|s| s.local_addr().map(|a| a.port())).collect::<io::Result<Vec<_>>>()?;
         let sockets = Arc::new(Sockets::new(sockets));
         let sessions: Arc<Mutex<HashMap<u32, ServerSessionEntry>>> = Arc::new(Mutex::new(HashMap::new()));
         let replay = Arc::new(Mutex::new(HandshakeReplayCache::new()));

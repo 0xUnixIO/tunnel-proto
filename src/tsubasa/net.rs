@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use super::tcp::{Dialed, Hub};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -15,6 +16,10 @@ const BUFFER: usize = 4 << 20;
 
 pub(super) enum Socket {
     Udp(UdpSocket),
+    /// 客户端走 TCP 的退路。
+    Dialed(Dialed),
+    /// 服务端收 TCP 的那一头。
+    Hub(Hub),
     #[cfg(test)]
     Line(std::sync::Arc<super::lossy::End>),
 }
@@ -29,9 +34,16 @@ impl Socket {
         Ok(Self::Udp(UdpSocket::from_std(s)?))
     }
 
+    /// 正在走 TCP 的退路。
+    pub fn is_tcp(&self) -> bool {
+        matches!(self, Self::Dialed(_))
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Udp(s) => s.local_addr(),
+            Self::Dialed(s) => Ok(s.local_addr()),
+            Self::Hub(s) => Ok(s.local_addr()),
             #[cfg(test)]
             Self::Line(s) => Ok(s.addr),
         }
@@ -40,6 +52,8 @@ impl Socket {
     pub async fn send_to(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
         match self {
             Self::Udp(s) => s.send_to(data, to).await,
+            Self::Dialed(s) => Ok(s.send(data)),
+            Self::Hub(s) => Ok(s.send(data, to)),
             #[cfg(test)]
             Self::Line(s) => Ok(s.send(data)),
         }
@@ -48,6 +62,8 @@ impl Socket {
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
             Self::Udp(s) => s.recv_from(buf).await,
+            Self::Dialed(s) => Ok(s.recv(buf).await),
+            Self::Hub(s) => Ok(s.recv(buf).await),
             #[cfg(test)]
             Self::Line(s) => Ok(s.recv(buf).await),
         }

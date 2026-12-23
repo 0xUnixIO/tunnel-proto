@@ -194,7 +194,7 @@ async fn trial(cfg: TsubasaConfig, l: Line, seed: u64, secs: usize) -> Run {
     let near = Arc::new(near);
     let mut failed = 0;
     let client = loop {
-        match TsubasaClient::connect_over(near.peer, cfg.clone(), Maker::Fixed(vec![Socket::Line(near.clone())])).await {
+        match TsubasaClient::connect_over(near.peer, cfg.clone(), Maker::Fixed(vec![Socket::Line(near.clone())]), None).await {
             Ok(c) => break c,
             Err(_) if failed < 20 => failed += 1,
             Err(e) => panic!("{e}"),
@@ -334,7 +334,7 @@ fn over(lines: &[Line], paths: usize, cut: Option<u64>, seed: u64, secs: usize) 
         let peer = near[0].peer;
         let left = Mutex::new(VecDeque::from(near));
         let make = move || left.lock().unwrap().pop_front().map(|e| Socket::Line(Arc::new(e))).ok_or_else(|| std::io::ErrorKind::NotFound.into());
-        let client = TsubasaClient::connect_over(peer, cfg, Maker::Given(Arc::new(make))).await.unwrap();
+        let client = TsubasaClient::connect_over(peer, cfg, Maker::Given(Arc::new(make)), None).await.unwrap();
         let mux = TsubasaMux::from_client(Arc::new(client));
         let mut s = mux.open_stream(&Target::domain("example.com", 80).unwrap()).await.unwrap();
         s.write_all(b"b").await.unwrap();
@@ -363,7 +363,7 @@ fn silence(seed: u64) {
         let (cut, peer) = (near.cut.clone(), near.peer);
         let mut near = Some(near);
         let make = Mutex::new(move || near.take().map(|e| Socket::Line(Arc::new(e))).ok_or_else(|| std::io::ErrorKind::NotFound.into()));
-        let client = TsubasaClient::connect_over(peer, cfg, Maker::Given(Arc::new(move || (make.lock().unwrap())()))).await.unwrap();
+        let client = TsubasaClient::connect_over(peer, cfg, Maker::Given(Arc::new(move || (make.lock().unwrap())())), None).await.unwrap();
         let mux = TsubasaMux::from_client(Arc::new(client));
         let to = Target::domain("example.com", 80).unwrap();
         let mut kept = Vec::new();
@@ -443,7 +443,8 @@ fn udp_share(l: Line, stripes: bool, seed: u64) -> Vec<f64> {
         let (near, far) = line(l, seed);
         let server = TsubasaServer::serve(vec![Socket::Line(Arc::new(far))], cfg.clone(), Vec::new()).unwrap();
         let peer = near.peer;
-        let mux = TsubasaMux::from_client(Arc::new(TsubasaClient::connect_over(peer, cfg, Maker::Fixed(vec![Socket::Line(Arc::new(near))])).await.unwrap()));
+        let mux =
+            TsubasaMux::from_client(Arc::new(TsubasaClient::connect_over(peer, cfg, Maker::Fixed(vec![Socket::Line(Arc::new(near))]), None).await.unwrap()));
         let c = mux.open_udp(&Target::domain("example.com", 443).unwrap()).await.unwrap();
         c.send(b"hi").unwrap();
         let (far, _streams) = TsubasaMux::from_server(server.accept().await.unwrap());
