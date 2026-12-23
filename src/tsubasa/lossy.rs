@@ -330,6 +330,7 @@ fn over(lines: &[Line], paths: usize, cut: Option<u64>, seed: u64, secs: usize) 
         let (near, far): (Vec<_>, Vec<_>) = lines.iter().enumerate().map(|(i, &l)| line_from(l, seed * 100 + i as u64, 1000 + i as u16)).unzip();
         serve(far, &cfg);
         let first = near[0].cut.clone();
+        near.iter().filter(|e| e.line.mbps == 0.0).for_each(|e| e.cut.store(true, Relaxed));
         let peer = near[0].peer;
         let left = Mutex::new(VecDeque::from(near));
         let make = move || left.lock().unwrap().pop_front().map(|e| Socket::Line(Arc::new(e))).ok_or_else(|| std::io::ErrorKind::NotFound.into());
@@ -382,6 +383,18 @@ fn a_cut_line_is_left_for_a_new_socket() {
     for seed in 1..=8 {
         let v = over(&[CLEAN; 2], 1, Some(10), seed, 30);
         assert!(v[17..].iter().all(|&x| x > 5.0), "{v:.1?}");
+    }
+}
+
+/// 公司网实测：约一半源端口的 UDP 完全不通，换个端口就好。建连和断线重来都不能死守一个。
+#[test]
+fn dead_ports_are_stepped_over() {
+    let dead = Line { mbps: 0.0, ..CLEAN };
+    for seed in 1..=8 {
+        let v = over(&[dead, dead, CLEAN, dead, dead, dead, CLEAN], 1, None, seed, 6);
+        assert!(v[3..].iter().all(|&x| x > 5.0), "{v:.1?}");
+        let v = over(&[CLEAN, dead, dead, dead, CLEAN], 1, Some(8), seed, 25);
+        assert!(v[14..].iter().all(|&x| x > 5.0), "{v:.1?}");
     }
 }
 

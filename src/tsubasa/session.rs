@@ -877,6 +877,44 @@ pub(super) enum Maker {
     Any(Make),
 }
 
+/// 有的网络出口有好几条线路，其中一些不放 UDP：同一个源端口要么一直通，要么一直不通。
+/// 所以没回音时不能死守一个端口，每隔这么久再加一个新的一起试，先通的赢。
+const NEXT_SOCKET: Duration = Duration::from_millis(300);
+const MAX_TRIES: usize = 8;
+
+/// 依次试最多 [`MAX_TRIES`] 个，前一个还没结果就加下一个，返回先成的。出错不是因为超时的直接返回。
+async fn first_of<T: Send + 'static, F: Future<Output = io::Result<T>> + Send + 'static>(mut next: impl FnMut() -> Option<F>) -> io::Result<T> {
+    let mut running = tokio::task::JoinSet::new();
+    let mut left = MAX_TRIES;
+    loop {
+        match (left > 0).then(&mut next).flatten() {
+            Some(f) => {
+                left -= 1;
+                running.spawn(f);
+            }
+            None => left = 0,
+        }
+        let until = Instant::now() + NEXT_SOCKET;
+        loop {
+            let done = if left > 0 {
+                match tokio::time::timeout_at(until, running.join_next()).await {
+                    Ok(d) => d,
+                    Err(_) => break,
+                }
+            } else {
+                running.join_next().await
+            };
+            match done {
+                Some(Ok(Err(e))) if e.kind() == io::ErrorKind::TimedOut => {}
+                Some(Ok(r)) => return r,
+                Some(Err(e)) => return Err(io::Error::other(e)),
+                None if left > 0 => break,
+                None => return Err(io::Error::new(io::ErrorKind::TimedOut, "tsubasa: no answer")),
+            }
+        }
+    }
+}
+
 /// 给客户端的路径换套接字。服务端以路径上最新的包的来源为准，换了之后会自己跟过来。
 #[derive(Clone)]
 pub(super) struct Rebinder {
@@ -888,24 +926,60 @@ pub(super) struct Rebinder {
 
 impl Rebinder {
     pub async fn rebind(&self) -> io::Result<()> {
-        for id in 0..self.sockets.len() {
-            self.replace(id as u8, false).await?;
+        let mut all = tokio::task::JoinSet::new();
+        for id in 0..self.sockets.len() as u8 {
+            let me = self.clone();
+            all.spawn(async move { me.replace(id, false).await });
+        }
+        while let Some(r) = all.join_next().await {
+            r.map_err(io::Error::other)??;
         }
         Ok(())
     }
 
+    /// 换成一个试过能通的套接字。都不通就换成新的，等以后再说。
     /// `elsewhere`：服务端有几个端口时换一个试试，原来的端口可能被封了。
     async fn replace(&self, id: u8, elsewhere: bool) -> io::Result<()> {
-        let make = self.make.as_ref().ok_or(io::ErrorKind::Unsupported)?;
-        self.sockets.replace(id as usize, make()?);
-        let (i, peer, wire) = {
+        let make = self.make.clone().ok_or(io::ErrorKind::Unsupported)?;
+        let mut spare = Some(make()?);
+        let won = first_of(|| {
+            let socket = spare.take().or_else(|| make().ok())?;
+            let core = self.core.clone();
+            let server = self.server;
+            Some(async move {
+                let (wire, to, out, session) = {
+                    let mut core = core.lock().await;
+                    let port = if elsewhere { core.server_ports.choose(&mut rand::rng()).copied() } else { None };
+                    let to = port.map(|p| SocketAddr::new(server.ip(), p)).or(core.paths.paths[id as usize].peer_addr).unwrap_or(server);
+                    let out = core.seal_frame(id, &Frame::Keepalive(KeepaliveKind::Empty)).2;
+                    (core.wire.clone(), to, out, core.session_id)
+                };
+                socket.send_to(&out, to).await?;
+                let mut buf = vec![0; 4096];
+                let answered = async {
+                    loop {
+                        let (n, from) = socket.recv_from(&mut buf).await?;
+                        if from == to && wire.open(&mut buf[..n]).is_some_and(|p| p.starts_with(&session.to_be_bytes())) {
+                            return io::Result::Ok(());
+                        }
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(1), answered).await??;
+                Ok((socket, to))
+            })
+        })
+        .await;
+        let (socket, to) = match won {
+            Ok(w) => w,
+            Err(_) => (make()?, self.server),
+        };
+        self.sockets.replace(id as usize, socket);
+        let (i, _, wire) = {
             let mut core = self.core.lock().await;
-            if elsewhere && let Some(&port) = core.server_ports.choose(&mut rand::rng()) {
-                core.paths.paths[id as usize].peer_addr = Some(SocketAddr::new(self.server.ip(), port));
-            }
+            core.paths.paths[id as usize].peer_addr = Some(to);
             core.moved(id)
         };
-        self.sockets.send(i, &wire, peer.unwrap_or(self.server)).await?;
+        self.sockets.send(i, &wire, to).await?;
         Ok(())
     }
 
@@ -1077,7 +1151,7 @@ impl TsubasaClient {
 
     pub(super) async fn connect_over(server_addr: SocketAddr, cfg: TsubasaConfig, maker: Maker) -> io::Result<Self> {
         let num_paths = cfg.paths.clamp(1, MAX_PATHS);
-        let (sockets, make, follow) = match maker {
+        let (mut sockets, make, follow) = match maker {
             Maker::Fixed(s) => (s, None, false),
             Maker::Given(m) => ((0..num_paths).map(|_| m()).collect::<io::Result<_>>()?, Some(m), false),
             Maker::Any(m) => ((0..num_paths).map(|_| m()).collect::<io::Result<_>>()?, Some(m), true),
@@ -1086,10 +1160,20 @@ impl TsubasaClient {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "wrong socket count"));
         }
         let mut tasks = tokio::task::JoinSet::new();
-        let mut core_state = match cfg.look.clone() {
-            Some(name) => Self::open_quic(&sockets[0], server_addr, cfg, &name).await?,
-            None => Self::open_plain(&sockets[0], server_addr, cfg).await?,
-        };
+        let mut first = Some(sockets.remove(0));
+        let (socket, mut core_state) = first_of(|| {
+            let socket = first.take().or_else(|| make.as_ref()?().ok())?;
+            let cfg = cfg.clone();
+            Some(async move {
+                let core = match cfg.look.clone() {
+                    Some(name) => Self::open_quic(&socket, server_addr, cfg, &name).await?,
+                    None => Self::open_plain(&socket, server_addr, cfg).await?,
+                };
+                Ok((socket, core))
+            })
+        })
+        .await?;
+        sockets.insert(0, socket);
         let wire = core_state.wire.clone();
         // 初始化客户端多路径
         for (pid, path) in core_state.paths.paths.iter_mut().enumerate().take(num_paths).skip(1) {
