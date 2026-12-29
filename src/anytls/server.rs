@@ -1,7 +1,8 @@
 //! AnyTLS 服务端会话：一条 TLS 连接上承载多个流。
 //!
 //! 协议没有单流流量控制，所以慢流只能靠服务端自己兜底：
-//! - 只有一个活跃流时，缓冲满了就停止读连接，让 TCP 去压对端；
+//! - 只有一个活跃流时，缓冲满了就停止读连接，让 TCP 去压对端。这时新流也打不开，
+//!   所以它若长时间一点都不消化，就重置它；慢但还在走的不受影响；
 //! - 有多个活跃流时，给卡住的流更大的缓冲和一段宽限期，仍不消化就只重置它，
 //!   不让它堵住同一连接上的其他流。
 
@@ -46,6 +47,8 @@ pub struct Options {
     pub queue_shared: usize,
     /// 共用连接时，缓冲满了之后的宽限期。
     pub stall_grace: Duration,
+    /// 独占连接时，缓冲满了之后最多容忍多久一点都不消化。
+    pub stall_exclusive: Duration,
     /// 没有任何活跃流时，连接最多保留多久。
     pub idle_timeout: Duration,
     /// 单次写连接的时限，防止对端不收数据时一直占着内存。
@@ -60,6 +63,7 @@ impl Default for Options {
             queue_exclusive: 128 * 1024,
             queue_shared: 512 * 1024,
             stall_grace: Duration::from_secs(5),
+            stall_exclusive: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(300),
             write_timeout: Duration::from_secs(60),
             max_streams: 1024,
@@ -379,17 +383,22 @@ impl<W: AsyncWrite + Unpin> Session<'_, W> {
             let alone = self.streams.len() <= 1;
             let Some(e) = self.streams.get(&id) else { return };
             let limit = if alone { self.opts.queue_exclusive } else { self.opts.queue_shared };
-            let wait = async {
-                while e.queue.bytes.load(Acquire) >= limit {
-                    tokio::select! {
-                        _ = e.queue.drained.notified() => {}
-                        _ = e.tx.closed() => return,
+            // 独占时只看有没有进展，慢流不会被重置；共用时必须在宽限期内降到上限以下。
+            let patience = if alone { self.opts.stall_exclusive } else { self.opts.stall_grace };
+            let mut deadline = Instant::now() + patience;
+            let mut stalled = false;
+            while !stalled && e.queue.bytes.load(Acquire) >= limit {
+                tokio::select! {
+                    _ = e.queue.drained.notified() => {
+                        if alone {
+                            deadline = Instant::now() + patience;
+                        }
                     }
+                    _ = e.tx.closed() => break,
+                    _ = sleep_until(deadline) => stalled = true,
                 }
-            };
-            if alone {
-                wait.await;
-            } else if timeout(self.opts.stall_grace, wait).await.is_err() {
+            }
+            if stalled {
                 self.streams.remove(&id);
                 let _ = self.shared.control(Cmd::Fin, id, b"").await;
                 return;
@@ -565,12 +574,33 @@ mod tests {
         for _ in 0..20 {
             c.write_all(&frame(Cmd::Push, 1, &[1; 500])).await.unwrap();
         }
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_secs(20)).await;
         assert!(s.queue.bytes.load(Acquire) <= 1500);
+        // 总时长远超期限，但每次都有进展
         let mut total = 0;
         while total < 10_000 {
             total += s.chunk().await.unwrap().len();
+            tokio::time::sleep(Duration::from_secs(20)).await;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lone_stuck_stream_is_reset_so_new_ones_can_open() {
+        let opts = Options { queue_exclusive: 1000, ..Options::default() };
+        let (mut c, mut streams, _t) = start(opts.clone());
+        c.write_all(&hello(&opts)).await.unwrap();
+        assert_eq!(read_frame(&mut c).await.0, 10);
+        c.write_all(&frame(Cmd::Syn, 1, b"")).await.unwrap();
+        let _stuck = streams.recv().await.unwrap();
+        for _ in 0..20 {
+            c.write_all(&frame(Cmd::Push, 1, &[1; 500])).await.unwrap();
+        }
+        c.write_all(&[frame(Cmd::Syn, 2, b""), frame(Cmd::Push, 2, b"hi")].concat()).await.unwrap();
+        let begin = Instant::now();
+        let mut s = streams.recv().await.unwrap();
+        assert_eq!((s.id(), &s.chunk().await.unwrap()[..]), (2, &b"hi"[..]));
+        assert!(begin.elapsed() >= Duration::from_secs(29), "{:?}", begin.elapsed());
+        assert_eq!(read_frame(&mut c).await, (3, 1, vec![]));
     }
 
     #[tokio::test(start_paused = true)]
